@@ -1,0 +1,55 @@
+//! CLI entrypoint for night-curtain.
+
+import Library.System.Platform;
+import Library.System.Terminal.Console;
+
+import ./AudioMute.btrc;
+import ./CurtainConfig.btrc;
+import ./SleepGuard.btrc;
+
+class NightCurtainApp {
+	class string targetName() {
+		if (Platform.isMacOS()) { return "macos"; }
+		if (Platform.isLinux()) { return "linux"; }
+		return "unsupported";
+	}
+
+	class int run(Vector<string> args) {
+		CurtainConfig config = CurtainConfig();
+		try {
+			config = CurtainConfig.parse(args);
+		} catch (string err) {
+			Console.error(f"night-curtain: {err}");
+			return 2;
+		}
+
+		if (config.helpRequested) {
+			Console.log(config.helpText);
+			return 0;
+		}
+
+		string target = NightCurtainApp.targetName();
+		if (target == "unsupported") {
+			Console.error("night-curtain: unsupported target platform (requires macOS or Linux)");
+			return 1;
+		}
+
+		var audio = AudioMuter.acquire(config.muteAudio);
+		var sleep = SleepGuard.acquire(config.sleepGuard);
+		try {
+			int exitCode = PlatformCurtain.run(config);
+			if (config.selfTest) {
+				Console.log(f"night-curtain self-test complete (platform={target}, backend={PlatformCurtain.backendName()}, audio_muted={audio.isActive()}, sleep_guard={sleep.isActive()})");
+			}
+			return exitCode;
+		} catch (string err) {
+			Console.error(f"night-curtain: {err}");
+			return 1;
+		} finally {
+			sleep.stop();
+			audio.restore();
+		}
+	}
+}
+
+int main(Vector<string> args) { return NightCurtainApp.run(args); }

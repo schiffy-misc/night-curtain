@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, macos-15 ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: Lint and format check
+        run: nix develop --command btrc-build task lint
+      - name: Run unit tests
+        run: nix develop --command btrc-build test
+      - name: Build night-curtain binary
+        run: nix develop --command btrc-build build
+      - name: Nix package build
+        run: nix build --no-link

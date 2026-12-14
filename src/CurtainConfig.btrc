@@ -1,0 +1,141 @@
+//! Command-line configuration and bounds validation for night-curtain.
+
+import Library.System.CLI;
+
+/// Validated runtime options for a night-curtain session.
+class CurtainConfig {
+	public int armMs;
+	public double moveThresholdPx;
+	public int maxSeconds;
+	public bool muteAudio;
+	public bool sleepGuard;
+	public bool selfTest;
+	public bool helpRequested;
+	public string helpText;
+
+	public CurtainConfig(int armMs = 2500, double moveThresholdPx = 12.0, int maxSeconds = 0, bool muteAudio = true, bool sleepGuard = true, bool selfTest = false, bool helpRequested = false, string helpText = "") {
+		self.armMs = armMs;
+		self.moveThresholdPx = moveThresholdPx;
+		self.maxSeconds = maxSeconds;
+		self.muteAudio = muteAudio;
+		self.sleepGuard = sleepGuard;
+		self.selfTest = selfTest;
+		self.helpRequested = helpRequested;
+		self.helpText = helpText;
+	}
+
+	/// Effective auto-exit duration in milliseconds for `--self-test` mode, or 0 when disabled.
+	public int effectiveSelfTestMs() {
+		if (!self.selfTest) { return 0; }
+		if (self.maxSeconds > 0) {
+			long long millis = (long long)self.maxSeconds * 1000LL;
+			return millis > 2147483647LL ? 2147483647 : (int)millis;
+		}
+		return 1000;
+	}
+
+	/// Declarative CLI specification shared by argument parsing and `--help`.
+	class CLISpec cliSpec() {
+		var spec = CLISpec("night-curtain", "Blank all displays to pure black, mute audio, prevent sleep, and dismiss instantly on input.");
+		spec.option("arm-ms", "MS", "Grace period in milliseconds before input dismisses (0..60000, default 2500)", "", "2500");
+		spec.option("move-px", "PX", "Pointer movement in pixels required to dismiss (1..500, default 12)", "", "12");
+		spec.option("max-seconds", "SEC", "Optional hard timeout in seconds (0..86400, 0 disables)", "", "0");
+		spec.flag("no-mute", "Leave system audio volume and mute state unchanged");
+		spec.flag("no-sleep-guard", "Do not prevent system or display sleep while active");
+		spec.flag("self-test", "Activate briefly, verify clean auto-exit, and restore all system state");
+		return spec;
+	}
+
+	/// Parses and validates command-line arguments (without argv[0]).
+	class CurtainConfig parse(Vector<string> args) {
+		var spec = CurtainConfig.cliSpec();
+		var parsed = spec.parse(args);
+		if (parsed.helpRequested) {
+			return CurtainConfig(helpRequested=true, helpText=parsed.help);
+		}
+		if (!parsed.ok()) {
+			throw parsed.errorMessage();
+		}
+
+		int armMs = CurtainConfig.parseBoundedInt(parsed.option("arm-ms"), "--arm-ms", 0, 60000);
+		double movePx = CurtainConfig.parseBoundedDouble(parsed.option("move-px"), "--move-px", 1.0, 500.0);
+		int maxSeconds = CurtainConfig.parseBoundedInt(parsed.option("max-seconds"), "--max-seconds", 0, 86400);
+		bool muteAudio = !parsed.flag("no-mute");
+		bool sleepGuard = !parsed.flag("no-sleep-guard");
+		bool selfTest = parsed.flag("self-test");
+		return CurtainConfig(armMs=armMs, moveThresholdPx=movePx, maxSeconds=maxSeconds, muteAudio=muteAudio, sleepGuard=sleepGuard, selfTest=selfTest);
+	}
+
+	/// Strictly parses an integer option and verifies its inclusive bounds.
+	class int parseBoundedInt(string raw, string flagName, int minimum, int maximum) {
+		string text = raw == null ? "" : raw.trim();
+		if (text.isEmpty()) {
+			throw f"{flagName} must be an integer between {minimum} and {maximum}";
+		}
+		int index = 0;
+		bool negative = false;
+		if (text.startsWith("-")) {
+			negative = true;
+			index = 1;
+		} else if (text.startsWith("+")) {
+			index = 1;
+		}
+		if (index >= text.length) {
+			throw f"{flagName} must be an integer, got '{raw}'";
+		}
+		long long value = 0LL;
+		while (index < text.length) {
+			char ch = text[index];
+			if (!Strings.isDigit(ch)) {
+				throw f"{flagName} must be an integer, got '{raw}'";
+			}
+			int digit = ch - '0';
+			if (value > (2147483648LL - (long long)digit) / 10LL) {
+				throw f"{flagName} is out of range ({minimum}..{maximum}), got '{raw}'";
+			}
+			value = value * 10LL + (long long)digit;
+			index++;
+		}
+		long long signedValue = negative ? -value : value;
+		if (signedValue < (long long)minimum || signedValue > (long long)maximum) {
+			throw f"{flagName} must be between {minimum} and {maximum}, got {signedValue}";
+		}
+		return (int)signedValue;
+	}
+
+	/// Strictly parses a finite decimal option and verifies its inclusive bounds.
+	class double parseBoundedDouble(string raw, string flagName, double minimum, double maximum) {
+		string text = raw == null ? "" : raw.trim();
+		if (text.isEmpty()) {
+			throw f"{flagName} must be a number between {minimum} and {maximum}";
+		}
+		int index = 0;
+		if (text.startsWith("-") || text.startsWith("+")) {
+			index = 1;
+		}
+		int digits = 0;
+		int dots = 0;
+		while (index < text.length) {
+			char ch = text[index];
+			if (Strings.isDigit(ch)) {
+				digits++;
+			} else if (ch == '.') {
+				dots++;
+				if (dots > 1) {
+					throw f"{flagName} must be a number, got '{raw}'";
+				}
+			} else {
+				throw f"{flagName} must be a number, got '{raw}'";
+			}
+			index++;
+		}
+		if (digits == 0) {
+			throw f"{flagName} must be a number, got '{raw}'";
+		}
+		double value = text.toDouble();
+		if (!Math.isFinite(value) || value < minimum || value > maximum) {
+			throw f"{flagName} must be between {minimum} and {maximum}, got '{raw}'";
+		}
+		return value;
+	}
+}

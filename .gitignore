@@ -1,0 +1,7 @@
+build/
+.btrc-cache/
+result
+result-*
+*.o
+*.dSYM/
+.DS_Store

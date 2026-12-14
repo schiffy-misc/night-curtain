@@ -1,0 +1,49 @@
+{
+  "nodes": {
+    "btrc": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1797222723,
+        "narHash": "sha256-f4NQSVTlvkNdq6qHq+687Eyfs+hgcjjEhmDEqI6RYis=",
+        "owner": "btr-apps",
+        "repo": "btrc",
+        "rev": "c5d7ad79efe679e5d9c4f66f501530aa9502f0f4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "btr-apps",
+        "repo": "btrc",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796171705,
+        "narHash": "sha256-I9pn9wdXH4dhwQGMhbLLtUeVp1t4Rh1Y9s1PMA6SPaY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "38ecf12a383071a988ae94e929e06447d74a34e4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-26.05-darwin",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "btrc": "btrc",
+        "nixpkgs": [
+          "btrc",
+          "nixpkgs"
+        ]
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
