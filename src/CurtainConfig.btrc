@@ -24,6 +24,10 @@ class CurtainConfig {
 		self.helpText = helpText;
 	}
 
+	/// Game Mode can advertise a live Wayland socket as well as XWayland.
+	/// Only the latter can mark this surface as a Gamescope external overlay.
+	class bool isGamescope(string wayland, string gamescope, string desktop, string session) { return !gamescope.isEmpty() || wayland.startsWith("gamescope-") || wayland.contains("/gamescope-") || desktop.toLower().contains("gamescope") || session.toLower() == "gamescope"; }
+
 	/// Effective auto-exit duration in milliseconds for `--self-test` mode, or 0 when disabled.
 	public int effectiveSelfTestMs() {
 		if (!self.selfTest) { return 0; }
@@ -36,12 +40,12 @@ class CurtainConfig {
 
 	/// Declarative CLI specification shared by argument parsing and `--help`.
 	class CLISpec cliSpec() {
-		var spec = CLISpec("night-curtain", "Blank all displays to pure black, mute audio, prevent sleep, and dismiss instantly on input.");
+		var spec = CLISpec("night-curtain", "Cover the display in black, mute audio and inhibit idle sleep until the next input.");
 		spec.option("arm-ms", "MS", "Grace period in milliseconds before input dismisses (0..60000, default 2500)", "", "2500");
 		spec.option("move-px", "PX", "Pointer movement in pixels required to dismiss (1..500, default 12)", "", "12");
 		spec.option("max-seconds", "SEC", "Optional hard timeout in seconds (0..86400, 0 disables)", "", "0");
 		spec.flag("no-mute", "Leave system audio volume and mute state unchanged");
-		spec.flag("no-sleep-guard", "Do not prevent system or display sleep while active");
+		spec.flag("no-sleep-guard", "Allow idle sleep while the curtain is active");
 		spec.flag("self-test", "Activate briefly, verify clean auto-exit, and restore all system state");
 		return spec;
 	}

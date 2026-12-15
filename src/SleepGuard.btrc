@@ -1,4 +1,4 @@
-//! Cross-platform RAII sleep and display-idle inhibitor.
+//! Keep the session active without vetoing Steam's suspend request.
 
 import Library.System.FileSystem;
 import Library.System.Platform;
@@ -26,42 +26,21 @@ class SleepGuardCommand {
 			}
 			return SleepGuardCommand("caffeinate", args);
 		}
-		if (isLinux) {
-			return SleepGuardCommand("systemd-inhibit", [
-				"--what=sleep:idle:handle-lid-switch",
-				"--who=night-curtain",
-				"--why=Blackout curtain active",
-				"--mode=block",
-				"sleep",
-				"86400",
-			]);
-		}
+		if (isLinux) { return SleepGuardCommand("systemd-inhibit", SleepGuardCommand.linuxIdleArguments()); }
 		return null;
 	}
 
-	/// Launches the full Linux sleep/lid inhibitor inside the active `systemd --user` manager
-	/// so SSH launches on a graphical seat obtain a full `sleep:idle:handle-lid-switch` lock.
+	/// Steam enters its suspend curtain before it calls logind. A blocked
+	/// suspend never generates the resume event Steam needs to exit that state.
+	private class Vector<string> linuxIdleArguments() { return ["--what=idle", "--who=night-curtain", "--why=Blackout curtain active", "--mode=block", "sleep", "86400"]; }
+
+	/// Retry the same idle lock on the graphical seat when started over SSH.
 	class SleepGuardCommand linuxUserManager(int ownerPid = 0, string inhibitExecutable = "systemd-inhibit") {
 		string unitBase = ownerPid > 0 ? f"night-curtain-sleep-guard-{ownerPid}" : "night-curtain-sleep-guard";
-		return SleepGuardCommand("systemd-run", [
-			"--user",
-			"--wait",
-			"--collect",
-			"--quiet",
-			f"--unit={unitBase}",
-			"--",
-			inhibitExecutable,
-			"--what=sleep:idle:handle-lid-switch",
-			"--who=night-curtain",
-			"--why=Blackout curtain active",
-			"--mode=block",
-			"sleep",
-			"86400",
-		], userUnit=f"{unitBase}.service");
+		Vector<string> args = ["--user", "--wait", "--collect", "--quiet", f"--unit={unitBase}", "--", inhibitExecutable];
+		for arg in SleepGuardCommand.linuxIdleArguments() { args.push(arg); }
+		return SleepGuardCommand("systemd-run", args, userUnit=f"{unitBase}.service");
 	}
-
-	/// Fallback inhibitor for Linux sessions where polkit restricts `sleep` or `handle-lid-switch`.
-	class SleepGuardCommand linuxIdleFallback() { return SleepGuardCommand("systemd-inhibit", ["--what=idle", "--who=night-curtain", "--why=Blackout curtain active", "--mode=block", "sleep", "86400",]); }
 
 	/// Returns the ordered sleep-inhibitor fallback chain for the specified platform.
 	class Vector<SleepGuardCommand> candidatesForPlatform(bool isMacOS, bool isLinux, int ownerPid, string inhibitExecutable = "systemd-inhibit") {
@@ -71,7 +50,6 @@ class SleepGuardCommand {
 		commands.push(primary);
 		if (isLinux) {
 			commands.push(SleepGuardCommand.linuxUserManager(ownerPid, inhibitExecutable));
-			commands.push(SleepGuardCommand.linuxIdleFallback());
 		}
 		return commands;
 	}

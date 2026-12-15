@@ -227,6 +227,15 @@ void testAudioMuterRaiiRestoreInvariants() {
 	Expect.intEq((long long)disabledFake.restoreCount, 0LL);
 }
 
+void testGamescopeSelection() {
+	Expect.isTrue(CurtainConfig.isGamescope("gamescope-wl", "", "", ""), "Game Mode has a live Wayland display");
+	Expect.isTrue(CurtainConfig.isGamescope("/run/user/1000/gamescope-0", "", "", ""), "absolute Wayland socket");
+	Expect.isTrue(CurtainConfig.isGamescope("wayland-0", "gamescope-0", "", ""), "nested session");
+	Expect.isTrue(CurtainConfig.isGamescope("wayland-1", "", "Gamescope:Steam", ""), "desktop identifier");
+	Expect.isTrue(CurtainConfig.isGamescope("", "", "", "gamescope"), "session identifier");
+	Expect.boolEq(CurtainConfig.isGamescope("wayland-0", "", "KDE", "plasma"), false, "desktop mode");
+}
+
 void testSleepGuardPlanningAndLifecycle() {
 	var check = Expect();
 
@@ -247,7 +256,7 @@ void testSleepGuardPlanningAndLifecycle() {
 	check.notNull(linuxCmd, "Linux sleep guard command");
 	if (linuxCmd != null) {
 		Expect.strEq(linuxCmd.executable, "systemd-inhibit");
-		Expect.strEq(linuxCmd.arguments.get(0), "--what=sleep:idle:handle-lid-switch");
+		Expect.strEq(linuxCmd.arguments.get(0), "--what=idle");
 		Expect.strEq(linuxCmd.userUnit, "");
 	}
 
@@ -261,30 +270,31 @@ void testSleepGuardPlanningAndLifecycle() {
 	Expect.strEq(userMgrCmd.arguments.get(4), "--unit=night-curtain-sleep-guard-4242");
 	Expect.strEq(userMgrCmd.arguments.get(5), "--");
 	Expect.strEq(userMgrCmd.arguments.get(6), "systemd-inhibit");
-	Expect.strEq(userMgrCmd.arguments.get(7), "--what=sleep:idle:handle-lid-switch");
+	Expect.strEq(userMgrCmd.arguments.get(7), "--what=idle");
 	Expect.strEq(userMgrCmd.arguments.get(10), "--mode=block");
 
-	var fallbackCmd = SleepGuardCommand.linuxIdleFallback();
-	Expect.strEq(fallbackCmd.executable, "systemd-inhibit");
-	Expect.strEq(fallbackCmd.arguments.get(0), "--what=idle");
-	Expect.strEq(fallbackCmd.userUnit, "");
-
-	// Platform candidate ordering: macOS has caffeinate only; Linux has direct -> systemd-run --user -> idle fallback.
+	// The direct and SSH fallback paths must both allow explicit suspend.
 	var macCandidates = SleepGuardCommand.candidatesForPlatform(true, false, 4242);
 	Expect.intEq((long long)macCandidates.length, 1LL, "macOS candidate count");
 	Expect.strEq(macCandidates.get(0).executable, "caffeinate");
 
 	var linuxCandidates = SleepGuardCommand.candidatesForPlatform(false, true, 4242, "/usr/bin/systemd-inhibit");
-	Expect.intEq((long long)linuxCandidates.length, 3LL, "Linux candidate count");
+	Expect.intEq((long long)linuxCandidates.length, 2LL, "Linux candidate count");
 	Expect.strEq(linuxCandidates.get(0).executable, "systemd-inhibit");
-	Expect.strEq(linuxCandidates.get(0).arguments.get(0), "--what=sleep:idle:handle-lid-switch");
+	for candidate in linuxCandidates {
+		int whatCount = 0;
+		for arg in candidate.arguments {
+			if (arg.startsWith("--what")) {
+				Expect.strEq(arg, "--what=idle", "Steam must be able to complete a suspend");
+				whatCount++;
+			}
+		}
+		Expect.intEq((long long)whatCount, 1LL, "never inherit the systemd-inhibit default sleep lock");
+	}
 	Expect.strEq(linuxCandidates.get(1).executable, "systemd-run");
 	Expect.strEq(linuxCandidates.get(1).arguments.get(0), "--user");
 	Expect.strEq(linuxCandidates.get(1).arguments.get(6), "/usr/bin/systemd-inhibit");
-	Expect.strEq(linuxCandidates.get(1).arguments.get(7), "--what=sleep:idle:handle-lid-switch");
 	Expect.strEq(linuxCandidates.get(1).userUnit, "night-curtain-sleep-guard-4242.service");
-	Expect.strEq(linuxCandidates.get(2).executable, "systemd-inhibit");
-	Expect.strEq(linuxCandidates.get(2).arguments.get(0), "--what=idle");
 
 	var unsupportedCandidates = SleepGuardCommand.candidatesForPlatform(false, false, 1);
 	Expect.intEq((long long)unsupportedCandidates.length, 0LL, "unsupported platform candidates");
@@ -318,7 +328,7 @@ void testSleepGuardFallbackOrder() {
 	check.notNull(falseBin, "false present");
 	if (sleepBin == null || shBin == null || falseBin == null) { return; }
 
-	// 1. Primary exits immediately -> promotes second candidate (systemd-run --user slot) without falling through to idle fallback.
+	// Primary exits immediately and the user manager path takes over.
 	{
 		var guard = SleepGuard.acquireFromCandidates([
 			SleepGuardCommand(falseBin, []),
@@ -370,6 +380,7 @@ void testSleepGuardFallbackOrder() {
 
 int main() {
 	var suite = TestSuite("night_curtain");
+	suite.add("gamescope_selection", testGamescopeSelection);
 	suite.add("cli_defaults_and_flags", testCliDefaultsAndFlags).add("cli_validation_bounds", testCliValidationBounds).add("mac_volume_parser", testMacVolumeParser).add("linux_audio_parsers", testLinuxAudioParsers).add("audio_muter_raii_restore", testAudioMuterRaiiRestoreInvariants).add("sleep_guard_planning_and_lifecycle", testSleepGuardPlanningAndLifecycle).add("sleep_guard_fallback_order", testSleepGuardFallbackOrder);
 	return suite.run();
 }

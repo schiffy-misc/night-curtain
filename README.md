@@ -1,6 +1,6 @@
 # night-curtain
 
-`night-curtain` blanks every attached display to pure black while keeping the compositor and GUI session alive, mutes system audio, inhibits system and display sleep, and dismisses immediately on any user input. On exit it restores the exact prior audio volume, audio mute state, and display backlight level, and stops the sleep inhibitor.
+`night-curtain` covers the display in black, mutes audio and inhibits idle sleep until you interact with it. On exit it restores audio and releases the inhibitor.
 
 ## Safety design
 
@@ -16,8 +16,9 @@ After the arming grace period (`--arm-ms`, default 2500 ms), four independent me
 On Linux, `night-curtain` chooses the matching display mechanism automatically:
 
 - Desktop Wayland sessions open a pure-black `Library.UI.Native` window that dismisses on key, pointer, scroll, or touch input, `/dev/input/event*` activity, KDE `GetSessionIdleTime` resets, or `SIGINT`/`SIGTERM`.
-- Steam Deck Game Mode (`gamescope-wl`) and SSH sessions with a writable `/sys/class/backlight/*/brightness` persist the saved brightness to `$XDG_RUNTIME_DIR/night-curtain-brightness` (recovering it automatically if a prior run was killed), open a pure-black `GAMESCOPE_EXTERNAL_OVERLAY=1` fullscreen X11 window when `DISPLAY` / `:0` is reachable, write `0` to the backlight, watch `GAMESCOPE_INPUT_COUNTER`, X11 input events, readable `/dev/input/event*` nodes, `/proc/interrupts` touch/keyboard IRQs, and `SIGINT`/`SIGTERM`, and always restore the exact saved brightness and remove the state file in `finally`.
-- Sleep inhibition tries direct `systemd-inhibit --what=sleep:idle:handle-lid-switch --mode=block`, then retries via `systemd-run --user --wait --collect --quiet` (stopping its transient unit on exit so SSH launches inside an active graphical `seat0` user manager still get full sleep and lid blocking), and falls back to `--what=idle` only if both are rejected or unavailable.
+- Steam Deck Game Mode uses a fullscreen black X11 window with `GAMESCOPE_EXTERNAL_OVERLAY=1`, even when Gamescope also advertises a Wayland socket. SSH launches can use the same overlay with access to the display. Without a reachable display the command exits with an error, except during a bounded headless self-test.
+- Steam controls panel brightness throughout. Night Curtain leaves the backlight, Steam configuration and any legacy brightness snapshot untouched.
+- Both the direct and `systemd-run --user` paths request `systemd-inhibit --what=idle`. Steam can still complete its own suspend and resume cycle.
 
 ## Usage
 

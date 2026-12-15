@@ -1,11 +1,5 @@
-//! Linux blackout curtain:
-//! 1. Desktop Wayland mode using pure-BTRC `Library.UI.Native` pure-black window,
-//!    keyboard/pointer/scroll/touch dismiss handlers, `/dev/input/event*` watcher,
-//!    and background KDE `GetSessionIdleTime` reset detection.
-//! 2. Steam Deck Game Mode / SSH backlight mode writing 0 to a writable
-//!    `/sys/class/backlight/*/brightness` while watching `/dev/input/event*`,
-//!    `/proc/interrupts` touch/keyboard IRQs, and SIGINT/SIGTERM, always restoring
-//!    the exact saved brightness in `finally`.
+//! Desktop Wayland and Gamescope XWayland both show black pixels.
+//! Steam persists panel brightness changes, even during an overlay.
 
 import Library.Interop.Callback;
 import Library.Media.Image;
@@ -22,58 +16,7 @@ import Library.UI.Native.IWindow;
 
 import ./CurtainConfig.btrc;
 
-/// Parses Linux `/proc/interrupts` input-device IRQ counts and KDE idle times.
 class LinuxWakeParsers {
-	/// Sums interrupt counts across CPUs for touchscreens, keyboards, and HID controllers,
-	/// intentionally excluding audio codecs such as `nau8821`.
-	class long long sumInputInterrupts(string procInterrupts) {
-		if (procInterrupts == null || procInterrupts.isEmpty()) { return 0LL; }
-		long long total = 0LL;
-		var lines = Strings.split(procInterrupts, "\n");
-		for line in lines {
-			string lower = line.toLower();
-			if (!LinuxWakeParsers.isInputInterruptLine(lower)) { continue; }
-			int colon = line.find(":", 0);
-			if (colon < 0) { continue; }
-			string tail = line.substring(colon + 1, line.length - colon - 1);
-			total = total + LinuxWakeParsers.sumLeadingNumericColumns(tail);
-		}
-		return total;
-	}
-
-	class bool isInputInterruptLine(string lowerLine) {
-		if (lowerLine.contains("nau8821") || lowerLine.contains("snd") || lowerLine.contains("audio")) {
-			return false;
-		}
-		return lowerLine.contains("fts") || lowerLine.contains("i8042") || lowerLine.contains("goodix") || lowerLine.contains("synaptics") || lowerLine.contains("elan") || lowerLine.contains("atmel") || lowerLine.contains("touch") || lowerLine.contains("hid") || lowerLine.contains("kbd") || lowerLine.contains("mouse");
-	}
-
-	class long long sumLeadingNumericColumns(string text) {
-		long long sum = 0LL;
-		int i = 0;
-		int len = text.length;
-		while (i < len) {
-			while (i < len && Strings.isSpace(text[i])) { i++; }
-			if (i >= len) { break; }
-			if (!Strings.isDigit(text[i])) { break; }
-			long long value = 0LL;
-			while (i < len && Strings.isDigit(text[i])) {
-				value = value * 10LL + (long long)(text[i] - '0');
-				i++;
-			}
-			sum = sum + value;
-		}
-		return sum;
-	}
-
-	class bool isDigits(string text) {
-		if (text == null || text.isEmpty()) { return false; }
-		for (int i = 0; i < text.length; i++) {
-			if (!Strings.isDigit(text[i])) { return false; }
-		}
-		return true;
-	}
-
 	/// Parses `qdbus org.freedesktop.ScreenSaver /ScreenSaver GetSessionIdleTime` milliseconds, or -1.
 	class long long parseIdleMillis(string output) {
 		if (output == null) { return -1LL; }
@@ -86,89 +29,6 @@ class LinuxWakeParsers {
 		}
 		return value;
 	}
-}
-
-/// Crash-safe sysfs backlight controller that persists the pre-curtain brightness in
-/// `$XDG_RUNTIME_DIR/night-curtain-brightness` so a `SIGKILL` cannot strand the panel at 0.
-class BacklightGuard {
-	public string brightnessPath;
-	private string stateFile;
-	public string savedBrightness;
-	private bool darkened;
-
-	private BacklightGuard(string brightnessPath, string stateFile, string savedBrightness) {
-		self.brightnessPath = brightnessPath;
-		self.stateFile = stateFile;
-		self.savedBrightness = savedBrightness;
-		self.darkened = false;
-	}
-
-	class string defaultStateFile() {
-		string runtimeDir = Environment.get("XDG_RUNTIME_DIR", "");
-		if (runtimeDir.isEmpty()) {
-			int uid = Platform.uid();
-			if (uid >= 0) {
-				runtimeDir = f"/run/user/{uid}";
-			}
-		}
-		if (runtimeDir.isEmpty() || !FileSystem.isDir(runtimeDir)) {
-			return "";
-		}
-		return PathTools.join(runtimeDir, "night-curtain-brightness");
-	}
-
-	/// Finds the first writable `/sys/class/backlight/*/brightness` device and recovers
-	/// any stale saved brightness left behind by a previously killed session.
-	class BacklightGuard? discover() {
-		string root = "/sys/class/backlight";
-		if (!FileSystem.isDir(root)) { return null; }
-		string stateFile = BacklightGuard.defaultStateFile();
-		var entries = FileSystem.listDir(root);
-		for entry in entries {
-			if (entry.isEmpty()) { continue; }
-			string path = PathTools.join(PathTools.join(root, entry), "brightness");
-			if (!FileSystem.exists(path)) { continue; }
-			/* If a previous run was killed while dark, restore the real level first. */
-			if (!stateFile.isEmpty() && FileSystem.isFile(stateFile)) {
-				string recovered = FileSystem.readText(stateFile).trim();
-				if (LinuxWakeParsers.isDigits(recovered)) {
-					FileSystem.writeText(path, recovered);
-				}
-				FileSystem.removeRecursive(stateFile);
-			}
-			string current = FileSystem.readText(path).trim();
-			if (current.isEmpty() || !LinuxWakeParsers.isDigits(current)) { continue; }
-			if (!FileSystem.writeText(path, current)) { continue; }
-			return BacklightGuard(path, stateFile, current);
-		}
-		return null;
-	}
-
-	public bool darken() {
-		if (self.darkened) { return true; }
-		if (!self.stateFile.isEmpty()) {
-			FileSystem.writeAtomic(self.stateFile, f"{self.savedBrightness}\n", 0o600);
-		}
-		if (!FileSystem.writeText(self.brightnessPath, "0")) {
-			if (!self.stateFile.isEmpty()) { FileSystem.removeRecursive(self.stateFile); }
-			return false;
-		}
-		self.darkened = true;
-		return true;
-	}
-
-	public void restore() {
-		if (!self.darkened) { return; }
-		self.darkened = false;
-		if (!FileSystem.writeText(self.brightnessPath, self.savedBrightness)) {
-			FileSystem.writeText(self.brightnessPath, f"{self.savedBrightness}\n");
-		}
-		if (!self.stateFile.isEmpty()) {
-			FileSystem.removeRecursive(self.stateFile);
-		}
-	}
-
-	public void __del__() { self.restore(); }
 }
 
 /// Background worker that watches KDE `GetSessionIdleTime` without blocking the UI thread.
@@ -432,61 +292,36 @@ class PlatformCurtain {
 		}
 	}
 
-	class int runBacklightCurtain(CurtainConfig config, BacklightGuard backlight) {
+	class int runOverlay(CurtainConfig config) {
 		nc_linux_install_signal_handlers();
 		try {
 			NcGamescopeOverlay? overlay = nc_gamescope_overlay_open();
-			if (!backlight.darken()) {
-				throw f"Cannot write backlight brightness at {backlight.brightnessPath}";
+			if (overlay == null) {
+				if (config.selfTest) { return PlatformCurtain.runHeadlessTimer(config); }
+				throw "Cannot open the Gamescope or X11 display. Check DISPLAY and XAUTHORITY.";
 			}
-			try {
-				NcLinuxInputWatch? watch = nc_linux_input_watch_open();
-				long long startMs = MonotonicClock.milliseconds();
-				long long deadlineMs = DesktopCurtainSession.computeDeadline(startMs, config);
-				bool armed = config.armMs <= 0;
-				long long baselineIrqs = 0LL;
+			NcLinuxInputWatch? watch = nc_linux_input_watch_open();
+			long long startMs = MonotonicClock.milliseconds();
+			long long deadlineMs = DesktopCurtainSession.computeDeadline(startMs, config);
+			bool armed = false;
 
-				if (armed) {
-					if (overlay != null) { nc_gamescope_overlay_arm(overlay); }
-					if (watch != null) { nc_linux_input_watch_drain(watch); }
-					baselineIrqs = LinuxWakeParsers.sumInputInterrupts(FileSystem.readText("/proc/interrupts"));
-				}
-
-				while (!nc_linux_signal_received()) {
-					if (deadlineMs > 0LL && !MonotonicClock.before(deadlineMs)) {
-						break;
-					}
-					if (!armed) {
-						long long now = MonotonicClock.milliseconds();
-						if (now - startMs >= (long long)config.armMs) {
-							armed = true;
-							if (overlay != null) { nc_gamescope_overlay_arm(overlay); }
-							if (watch != null) { nc_linux_input_watch_drain(watch); }
-							baselineIrqs = LinuxWakeParsers.sumInputInterrupts(FileSystem.readText("/proc/interrupts"));
-						} else {
-							Timer.sleepMillis(50);
-						}
+			while (!nc_linux_signal_received()) {
+				if (deadlineMs > 0LL && !MonotonicClock.before(deadlineMs)) { break; }
+				if (!armed) {
+					if (MonotonicClock.milliseconds() - startMs < (long long)config.armMs) {
+						Timer.sleepMillis(25);
 						continue;
 					}
-					if (overlay != null && nc_gamescope_overlay_poll_activity(overlay, config.moveThresholdPx)) {
-						break;
-					}
-					if (watch != null && nc_linux_input_watch_poll_activity(watch, 100, config.moveThresholdPx)) {
-						break;
-					}
-					if (watch == null) {
-						Timer.sleepMillis(100);
-					}
-					if (overlay != null && nc_gamescope_overlay_poll_activity(overlay, config.moveThresholdPx)) {
-						break;
-					}
-					long long currentIrqs = LinuxWakeParsers.sumInputInterrupts(FileSystem.readText("/proc/interrupts"));
-					if (currentIrqs > baselineIrqs) {
-						break;
-					}
+					if (watch != null) { nc_linux_input_watch_drain(watch); }
+					nc_gamescope_overlay_arm(overlay);
+					armed = true;
 				}
-			} finally {
-				backlight.restore();
+				if (nc_gamescope_overlay_poll_activity(overlay, config.moveThresholdPx)) { break; }
+				if (watch == null) {
+					Timer.sleepMillis(25);
+				} else if (nc_linux_input_watch_poll_activity(watch, 25, config.moveThresholdPx)) {
+					break;
+				}
 			}
 			return 0;
 		} finally {
@@ -494,34 +329,18 @@ class PlatformCurtain {
 		}
 	}
 
-	class int runHeadlessTimer(CurtainConfig config) {
-		nc_linux_install_signal_handlers();
-		try {
-			long long startMs = MonotonicClock.milliseconds();
-			long long deadlineMs = DesktopCurtainSession.computeDeadline(startMs, config);
-			while (!nc_linux_signal_received()) {
-				if (deadlineMs > 0LL && !MonotonicClock.before(deadlineMs)) {
-					break;
-				}
-				Timer.sleepMillis(50);
-			}
-			return 0;
-		} finally {
-			nc_linux_restore_signal_handlers();
+	private class int runHeadlessTimer(CurtainConfig config) {
+		long long deadlineMs = DesktopCurtainSession.computeDeadline(MonotonicClock.milliseconds(), config);
+		while (!nc_linux_signal_received() && MonotonicClock.before(deadlineMs)) {
+			Timer.sleepMillis(50);
 		}
+		return 0;
 	}
 
 	class int run(CurtainConfig config) {
-		if (PlatformCurtain.hasWaylandDesktop()) {
+		if (!CurtainConfig.isGamescope(Environment.get("WAYLAND_DISPLAY", ""), Environment.get("GAMESCOPE_WAYLAND_DISPLAY", ""), Environment.get("XDG_CURRENT_DESKTOP", ""), Environment.get("XDG_SESSION_DESKTOP", "")) && PlatformCurtain.hasWaylandDesktop()) {
 			return PlatformCurtain.runDesktopWayland(config);
 		}
-		BacklightGuard? backlight = BacklightGuard.discover();
-		if (backlight != null) {
-			return PlatformCurtain.runBacklightCurtain(config, backlight);
-		}
-		if (config.selfTest || config.maxSeconds > 0) {
-			return PlatformCurtain.runHeadlessTimer(config);
-		}
-		throw "No desktop Wayland display or writable /sys/class/backlight device is available";
+		return PlatformCurtain.runOverlay(config);
 	}
 }
