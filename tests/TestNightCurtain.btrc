@@ -236,6 +236,32 @@ void testGamescopeSelection() {
 	Expect.boolEq(CurtainConfig.isGamescope("wayland-0", "", "KDE", "plasma"), false, "desktop mode");
 }
 
+void testGamepadWake() {
+	for (int code = 0x130; code <= 0x13e; code++) {
+		Expect.isTrue(nc_test_button_cycle(code), "face buttons, shoulders, menu and thumbsticks");
+	}
+	for (int code = 0x220; code <= 0x223; code++) {
+		Expect.isTrue(nc_test_button_cycle(code), "D-pad keys");
+	}
+	Expect.isTrue(nc_test_axis(-1, 1, 0, -1), "digital D-pad left");
+	Expect.isTrue(nc_test_axis(-1, 1, 0, 1), "digital D-pad right");
+	Expect.isTrue(nc_test_axis(0, 255, 0, 32), "Xbox trigger");
+	Expect.isTrue(nc_test_axis(0, 32767, 0, 4096), "Deck trigger");
+	Expect.isTrue(nc_test_axis(-32767, 32767, 300, -5000), "stick travel");
+	Expect.boolEq(nc_test_axis(-32767, 32767, 300, 450), false, "stick noise");
+	Expect.isTrue(nc_test_held_at_launch(), "wait for a fresh press");
+	Expect.isTrue(nc_test_deck_report(8, 128, 64), "Deck A");
+	Expect.isTrue(nc_test_deck_report(9, 32, 64), "Deck Steam button");
+	Expect.isTrue(nc_test_deck_report(9, 1, 64), "Deck D-pad");
+	Expect.isTrue(nc_test_deck_report(13, 2, 64), "Deck grip");
+	Expect.isTrue(nc_test_deck_report(45, 16, 64), "Deck left trigger");
+	Expect.isTrue(nc_test_deck_report(55, 224, 64), "Deck right stick");
+	Expect.boolEq(nc_test_deck_report(8, 32, 30), false, "truncated HID packet");
+	Expect.boolEq(nc_test_deck_report(4, 32, 64), false, "sequence counter");
+	Expect.boolEq(nc_test_deck_report(27, 127, 64), false, "accelerometer");
+	Expect.boolEq(nc_test_deck_report(49, 1, 64), false, "stick drift");
+}
+
 void testSleepGuardPlanningAndLifecycle() {
 	var check = Expect();
 
@@ -381,6 +407,7 @@ void testSleepGuardFallbackOrder() {
 int main() {
 	var suite = TestSuite("night_curtain");
 	suite.add("gamescope_selection", testGamescopeSelection);
+	suite.add("gamepad_wake", testGamepadWake);
 	suite.add("cli_defaults_and_flags", testCliDefaultsAndFlags).add("cli_validation_bounds", testCliValidationBounds).add("mac_volume_parser", testMacVolumeParser).add("linux_audio_parsers", testLinuxAudioParsers).add("audio_muter_raii_restore", testAudioMuterRaiiRestoreInvariants).add("sleep_guard_planning_and_lifecycle", testSleepGuardPlanningAndLifecycle).add("sleep_guard_fallback_order", testSleepGuardFallbackOrder);
 	return suite.run();
 }

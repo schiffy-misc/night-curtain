@@ -50,6 +50,13 @@ implementation = "LinuxCurtain"
 os = ["linux"]
 
 [[native.bindings]]
+module = "tests.TestNightCurtain"
+header = "native/gamepad_test.h"
+language = "c"
+standard = "c11"
+symbols = ["nc_test_axis", "nc_test_button_cycle", "nc_test_deck_report", "nc_test_held_at_launch"]
+
+[[native.bindings]]
 module = "MacCurtain"
 header = "native/mac_curtain.h"
 language = "c"

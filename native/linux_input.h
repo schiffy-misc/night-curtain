@@ -10,7 +10,7 @@ void nc_linux_install_signal_handlers(void);
 void nc_linux_restore_signal_handlers(void);
 bool nc_linux_signal_received(void);
 
-NcLinuxInputWatch nc_linux_input_watch_open(void);
+NcLinuxInputWatch nc_linux_input_watch_open(bool watch_deck_hid);
 void nc_linux_input_watch_close(NcLinuxInputWatch watch);
 void nc_linux_input_watch_drain(NcLinuxInputWatch watch);
 bool nc_linux_input_watch_poll_activity(NcLinuxInputWatch watch, int timeout_ms, double move_threshold_px);

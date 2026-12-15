@@ -17,6 +17,7 @@ On Linux, `night-curtain` chooses the matching display mechanism automatically:
 
 - Desktop Wayland sessions open a pure-black `Library.UI.Native` window that dismisses on key, pointer, scroll, or touch input, `/dev/input/event*` activity, KDE `GetSessionIdleTime` resets, or `SIGINT`/`SIGTERM`.
 - Steam Deck Game Mode uses a fullscreen black X11 window with `GAMESCOPE_EXTERNAL_OVERLAY=1`, even when Gamescope also advertises a Wayland socket. SSH launches can use the same overlay with access to the display. Without a reachable display the command exits with an error, except during a bounded headless self-test.
+- Press a button, move a stick or squeeze a trigger after the arming period to dismiss the overlay. Night Curtain checks controller state even when another client has grabbed the event queue. It also reads Deck HID input when Steam uses the raw controller interface and the kernel gamepad is absent. These paths need read access to the corresponding devices.
 - Steam controls panel brightness throughout. Night Curtain leaves the backlight, Steam configuration and any legacy brightness snapshot untouched.
 - Both the direct and `systemd-run --user` paths request `systemd-inhibit --what=idle`. Steam can still complete its own suspend and resume cycle.
 

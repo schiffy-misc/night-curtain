@@ -262,7 +262,7 @@ class PlatformCurtain {
 				blackPanel.setDarkAppearance(true);
 				window.attachRoot(blackPanel);
 
-				NcLinuxInputWatch? watch = nc_linux_input_watch_open();
+				NcLinuxInputWatch? watch = nc_linux_input_watch_open(false);
 				long long startMs = MonotonicClock.milliseconds();
 				string? qdbus = Process.findExecutable("qdbus");
 				if (qdbus != null) {
@@ -300,7 +300,7 @@ class PlatformCurtain {
 				if (config.selfTest) { return PlatformCurtain.runHeadlessTimer(config); }
 				throw "Cannot open the Gamescope or X11 display. Check DISPLAY and XAUTHORITY.";
 			}
-			NcLinuxInputWatch? watch = nc_linux_input_watch_open();
+			NcLinuxInputWatch? watch = nc_linux_input_watch_open(true);
 			long long startMs = MonotonicClock.milliseconds();
 			long long deadlineMs = DesktopCurtainSession.computeDeadline(startMs, config);
 			bool armed = false;
