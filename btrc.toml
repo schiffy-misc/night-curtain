@@ -1,109 +1,59 @@
-manifest-version = 1
-
 [package]
-name = "night_curtain"
-exports = ["CurtainConfig", "AudioMute", "SleepGuard"]
+name = "NightCurtain"
+stdlib = ["Library.Core", "Library.Image", "Library.System", "Library.UI"]
 
-[workspace]
-build_dir = "build"
-
-[defaults]
-strict_imports = true
-module_units = false
-target = "host"
-
-[bin.night-curtain]
-entry = "src/Main.btrc"
-
-[tests.unit]
-glob = "tests/Test*.btrc"
-timeout_seconds = 60
-
-[checks]
-format = true
-pure_btrc = true
-pure_roots = ["src", "tests"]
-max_class_loc = 2000
-warn_class_loc = 500
-
-[task.lint-native]
-description = "Compile platform native C11/ObjC shims with -Wall -Wextra -Werror -pedantic-errors"
-cmd = ["sh", "-eu", "-c", "if [ \"$(uname -s)\" = Darwin ]; then ${CC:-clang} -x objective-c -std=c11 -Wall -Wextra -Werror -pedantic-errors -Inative -c native/mac_curtain.m -o /dev/null; else ${CC:-cc} -x c -std=c11 -Wall -Wextra -Werror -pedantic-errors -Inative $(pkg-config --cflags x11) -c native/linux_input.c -o /dev/null; fi"]
-
-[task.lint]
-description = "Run btrc-build checks and strict native C11/ObjC compilation checks"
-depends_on = ["lint-native"]
-cmd = ["btrc-build", "check"]
-
-[task.self-test]
-description = "Build and run night-curtain --self-test briefly to verify teardown"
-cmd = ["sh", "-eu", "-c", "btrc-build build night-curtain && ./build/bin/night-curtain --self-test --arm-ms 200 --max-seconds 1"]
-
-[[package.providers]]
-module = "Main"
-implementation = "MacCurtain"
+[[platform.modules]]
 os = ["macos"]
+module = "NightCurtain.PlatformCurtain"
+file = "MacCurtain.btrc"
 
-[[package.providers]]
-module = "Main"
-implementation = "LinuxCurtain"
+[[platform.modules]]
 os = ["linux"]
+module = "NightCurtain.PlatformCurtain"
+file = "LinuxCurtain.btrc"
 
 [[native.bindings]]
-module = "tests.TestNightCurtain"
-header = "native/gamepad_test.h"
-language = "c"
-standard = "c11"
+module = "NightCurtain.GamepadTestNative"
+conventions = "c"
+header = ["native/gamepad_test.h"]
 symbols = ["nc_test_axis", "nc_test_button_cycle", "nc_test_deck_report", "nc_test_held_at_launch"]
 
+[[native.libraries]]
+modules = ["NightCurtain.GamepadTestNative"]
+sources = ["native/gamepad_test.c"]
+include-dirs = ["native"]
+
 [[native.bindings]]
-module = "MacCurtain"
-header = "native/mac_curtain.h"
-language = "c"
-standard = "c11"
+module = "NightCurtain.MacCurtainNative"
+os = ["macos"]
+conventions = "c"
+header = ["native/mac_curtain.h"]
 symbols = ["nc_run_mac_curtain"]
-os = ["macos"]
 
-[[native.sources]]
-path = "native/mac_curtain.m"
-language = "objective-c"
-standard = "c11"
-modules = ["MacCurtain"]
+[[native.libraries]]
 os = ["macos"]
+modules = ["NightCurtain.MacCurtainNative"]
+sources = ["native/mac_curtain.m"]
+include-dirs = ["native"]
 
-[[native.include-directories]]
-path = "native"
-modules = ["MacCurtain"]
+[[native.libraries]]
 os = ["macos"]
+framework = "AppKit"
 
-[[native.frameworks]]
-name = "AppKit"
-modules = ["MacCurtain"]
+[[native.libraries]]
 os = ["macos"]
+framework = "CoreGraphics"
 
-[[native.frameworks]]
-name = "CoreGraphics"
-modules = ["MacCurtain"]
+[[native.libraries]]
 os = ["macos"]
-
-[[native.frameworks]]
-name = "Foundation"
-modules = ["MacCurtain"]
-os = ["macos"]
-
-[[native.pkg-config]]
-name = "x11"
-modules = ["LinuxCurtain"]
-os = ["linux"]
+framework = "Foundation"
 
 [[native.bindings]]
-module = "LinuxCurtain"
-header = "native/linux_input.h"
-language = "c"
-standard = "c11"
+module = "NightCurtain.LinuxInputNative"
+os = ["linux"]
+conventions = "c"
+header = ["native/linux_input.h"]
 symbols = [
-	"NcLinuxInputWatch",
-	"NcGamescopeOverlay",
 	"nc_linux_install_signal_handlers",
 	"nc_linux_restore_signal_handlers",
 	"nc_linux_signal_received",
@@ -116,31 +66,42 @@ symbols = [
 	"nc_gamescope_overlay_arm",
 	"nc_gamescope_overlay_poll_activity",
 ]
-owned-results = ["nc_linux_input_watch_open", "nc_gamescope_overlay_open"]
-borrowed-parameters = [
-	"nc_linux_input_watch_drain.watch",
-	"nc_linux_input_watch_poll_activity.watch",
-	"nc_gamescope_overlay_arm.overlay",
-	"nc_gamescope_overlay_poll_activity.overlay",
-]
-os = ["linux"]
 
 [native.bindings.resources.NcLinuxInputWatch]
 ownership = "unique"
 release = "nc_linux_input_watch_close"
+nullable = true
+send = true
 
 [native.bindings.resources.NcGamescopeOverlay]
 ownership = "unique"
 release = "nc_gamescope_overlay_close"
+nullable = true
 
-[[native.sources]]
-path = "native/linux_input.c"
-language = "c"
-standard = "c11"
-modules = ["LinuxCurtain"]
-os = ["linux"]
+[native.bindings.overrides.nc_linux_input_watch_open]
+result = "owned"
 
-[[native.include-directories]]
-path = "native"
-modules = ["LinuxCurtain"]
+[native.bindings.overrides.nc_gamescope_overlay_open]
+result = "owned"
+
+[native.bindings.overrides.nc_linux_input_watch_drain.parameters]
+watch = "borrowed"
+
+[native.bindings.overrides.nc_linux_input_watch_poll_activity.parameters]
+watch = "borrowed"
+
+[native.bindings.overrides.nc_gamescope_overlay_arm.parameters]
+overlay = "borrowed"
+
+[native.bindings.overrides.nc_gamescope_overlay_poll_activity.parameters]
+overlay = "borrowed"
+
+[[native.libraries]]
 os = ["linux"]
+modules = ["NightCurtain.LinuxInputNative"]
+sources = ["native/linux_input.c"]
+include-dirs = ["native"]
+
+[[native.libraries]]
+os = ["linux"]
+pkg-config = "x11"

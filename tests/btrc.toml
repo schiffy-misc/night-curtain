@@ -1,0 +1,6 @@
+[package]
+name = "NightCurtainTests"
+stdlib = ["Library.Core", "Library.System", "Library.Testing"]
+
+[dependencies]
+NightCurtain = { path = ".." }

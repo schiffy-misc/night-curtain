@@ -1,0 +1,15 @@
+//! macOS blackout curtain backed by declarative `native/mac_curtain.h` + `native/mac_curtain.m`.
+
+import NightCurtain.CurtainConfig;
+import NightCurtain.MacCurtainNative;
+
+/// Target provider selected on macOS via `[[platform.modules]]`.
+public class PlatformCurtain {
+	public static string backendName() {
+		return "macos-appkit";
+	}
+
+	public static i32 run(CurtainConfig config) {
+		return nc_run_mac_curtain(config.armMs, config.moveThresholdPx, config.maxSeconds, config.effectiveSelfTestMs());
+	}
+}

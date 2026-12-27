@@ -1,0 +1,223 @@
+//! Keep the session active without vetoing Steam's suspend request.
+
+import Library.Core.Time.Clock;
+import Library.System.{ChildPipe, Env, File, Path, Process, TargetOS};
+
+/// Executable and arguments for a platform sleep inhibitor child process.
+public class SleepGuardCommand {
+	public const string executable;
+	public const Vector<string> arguments;
+	public const string userUnit;
+
+	public SleepGuardCommand(string executable, Vector<string> arguments, string userUnit = "") {
+		self.executable = executable;
+		self.arguments = arguments;
+		self.userUnit = userUnit;
+	}
+
+	/// Returns the primary sleep inhibitor invocation for the specified platform.
+	public static SleepGuardCommand? forPlatform(bool isMacOS, bool isLinux, i32 ownerPid) {
+		if (isMacOS) {
+			Vector<string> args = ["-i", "-s", "-d"];
+			if (ownerPid > 0) {
+				args.push("-w");
+				args.push(f"{ownerPid}");
+			}
+			return SleepGuardCommand("caffeinate", args);
+		}
+		if (isLinux) {
+			return SleepGuardCommand("systemd-inhibit", SleepGuardCommand.linuxIdleArguments());
+		}
+		return null;
+	}
+
+	/// Steam enters its suspend curtain before it calls logind. A blocked suspend never generates the resume event
+	/// Steam needs to exit that state.
+	private static Vector<string> linuxIdleArguments() {
+		return ["--what=idle", "--who=night-curtain", "--why=Blackout curtain active", "--mode=block", "sleep", "86400"];
+	}
+
+	/// Retry the same idle lock on the graphical seat when started over SSH.
+	public static SleepGuardCommand linuxUserManager(i32 ownerPid = 0, string inhibitExecutable = "systemd-inhibit") {
+		string unitBase = ownerPid > 0 ? f"night-curtain-sleep-guard-{ownerPid}" : "night-curtain-sleep-guard";
+		Vector<string> args = ["--user", "--wait", "--collect", "--quiet", f"--unit={unitBase}", "--", inhibitExecutable];
+		for arg in SleepGuardCommand.linuxIdleArguments() {
+			args.push(arg);
+		}
+		return SleepGuardCommand("systemd-run", args, userUnit = f"{unitBase}.service");
+	}
+
+	/// Returns the ordered sleep-inhibitor fallback chain for the specified platform.
+	public static Vector<SleepGuardCommand> candidatesForPlatform(bool isMacOS, bool isLinux, i32 ownerPid, string inhibitExecutable = "systemd-inhibit") {
+		Vector<SleepGuardCommand> commands = [];
+		SleepGuardCommand? primary = SleepGuardCommand.forPlatform(isMacOS, isLinux, ownerPid);
+		if (primary == null) {
+			return commands;
+		}
+		commands.push(primary);
+		if (isLinux) {
+			commands.push(SleepGuardCommand.linuxUserManager(ownerPid, inhibitExecutable));
+		}
+		return commands;
+	}
+}
+
+/// RAII guard holding a background sleep-inhibitor process until stopped or destroyed.
+public class SleepGuard {
+	@closes private ChildProcess? child;
+	private const string commandExecutable;
+	private string userUnit;
+	private bool stopped;
+
+	private SleepGuard(@closes ChildProcess? child, string commandExecutable = "", string userUnit = "") {
+		self.child = child;
+		self.commandExecutable = commandExecutable;
+		self.userUnit = userUnit;
+		self.stopped = child == null;
+	}
+
+	/// Populates `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when missing under SSH.
+	public static Map<string, string>? linuxSessionEnv() {
+		Map<string, string> env = {};
+		string runtimeDir = Env.getOr("XDG_RUNTIME_DIR", "");
+		if (runtimeDir.isEmpty) {
+			runtimeDir = f"/run/user/{Process.uid()}";
+			env["XDG_RUNTIME_DIR"] = runtimeDir;
+		}
+		if (!Env.has("DBUS_SESSION_BUS_ADDRESS") && !runtimeDir.isEmpty) {
+			string busPath = Path.join(runtimeDir, "bus");
+			if (File.exists(busPath)) {
+				env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={busPath}";
+			}
+		}
+		return env.isEmpty ? null : env;
+	}
+
+	/// Starts the first sleep-inhibitor candidate that stays active past startup validation.
+	public static SleepGuard acquireFromCandidates(Vector<SleepGuardCommand> candidates, i64 stabilityChecks = 15, i64 pollStepMs = 20, Map<string, string>? environment = null) {
+		i64 count = candidates.length;
+		for (i64 i = 0; i < count; i += 1) {
+			SleepGuardCommand cmd = candidates[i];
+			SleepGuard? guard = SleepGuard.startCommand(cmd.executable, cmd.arguments, userUnit = cmd.userUnit, environment = environment);
+			try {
+				if (guard.pid() <= 0) {
+					continue;
+				}
+				if (i + 1 >= count) {
+					SleepGuard result = guard;
+					guard = null;
+					return result;
+				}
+				for (i64 step = 0; step < stabilityChecks; step += 1) {
+					if (!guard.isActive()) {
+						break;
+					}
+					Clock.sleepMillis(pollStepMs);
+				}
+				if (guard.isActive()) {
+					SleepGuard result = guard;
+					guard = null;
+					return result;
+				}
+			} finally {
+				guard?.close();
+			}
+		}
+		return SleepGuard(null);
+	}
+
+	/// Starts the platform sleep inhibitor when `enabled` is true and available.
+	public static SleepGuard acquire(bool enabled) {
+		if (!enabled) {
+			return SleepGuard(null);
+		}
+		TargetOS os = PlatformInfo.current().target;
+		bool isMacOS = os == TargetOS.MacOS;
+		bool isLinux = os == TargetOS.Linux;
+		string inhibitBin = "systemd-inhibit";
+		if (isLinux) {
+			string? resolvedInhibit = Process.findExecutable("systemd-inhibit");
+			if (resolvedInhibit != null) {
+				inhibitBin = resolvedInhibit;
+			}
+		}
+		Vector<SleepGuardCommand> candidates = SleepGuardCommand.candidatesForPlatform(isMacOS, isLinux, Process.pid(), inhibitBin);
+		Map<string, string>? env = isLinux ? SleepGuard.linuxSessionEnv() : null;
+		return SleepGuard.acquireFromCandidates(candidates, stabilityChecks = 15, pollStepMs = 20, environment = env);
+	}
+
+	/// Starts an arbitrary inhibitor command with child cleanup on stop or drop.
+	public static SleepGuard startCommand(string executable, Vector<string> arguments, string userUnit = "", Map<string, string>? environment = null) {
+		string? resolved = Process.findExecutable(executable);
+		if (resolved == null || !File.exists(resolved)) {
+			return SleepGuard(null);
+		}
+		try {
+			ChildProcess proc = Process.spawn(resolved, arguments, env = environment, pipes = true, errors = ChildErrors.WithOutput);
+			return SleepGuard(proc, commandExecutable = executable, userUnit = userUnit);
+		} catch (IError ignored) {
+			return SleepGuard(null);
+		}
+	}
+
+	public bool isActive() {
+		ChildProcess? proc = self.child;
+		if (proc == null || self.stopped) {
+			return false;
+		}
+		try {
+			return proc.tryWait() == null;
+		} catch (IError ignored) {
+			return false;
+		}
+	}
+
+	public i32 pid() {
+		ChildProcess? proc = self.child;
+		return proc == null ? -1 : proc.pid;
+	}
+
+	public string executable() {
+		return self.commandExecutable;
+	}
+
+	public string activeUserUnit() {
+		return self.userUnit;
+	}
+
+	/// Idempotently stops any transient user unit and terminates/reaps the child process.
+	@noThrow public void stop() {
+		if (!self.stopped) {
+			self.stopped = true;
+			string unit = self.userUnit;
+			self.userUnit = "";
+			if (!unit.isEmpty) {
+				try {
+					string? systemctl = Process.findExecutable("systemctl");
+					if (systemctl != null) {
+						Process.runStatus(systemctl, ["--user", "stop", unit], env = SleepGuard.linuxSessionEnv(), timeoutMs = 2000);
+					}
+				} catch (IError ignored) {}
+			}
+		}
+		ChildProcess? proc = self.child;
+		if (proc != null) {
+			try {
+				proc.stop(500);
+			} catch (IError ignored) {}
+		}
+		self.child?.close();
+		self.child = null;
+	}
+
+	/// Closes the guard, stopping any running sleep inhibitor. Safe to call more than once.
+	@closes @noThrow public void close() {
+		self.stop();
+		self.child?.close();
+		self.child = null;
+	}
+
+	~SleepGuard() {
+		self.close();
+	}
+}

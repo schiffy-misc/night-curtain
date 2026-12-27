@@ -1,0 +1,284 @@
+//! Desktop Wayland and Gamescope XWayland both show black pixels.
+//! Steam persists panel brightness changes, even during an overlay.
+
+import Library.Core.Bytes.ASCII;
+import Library.Core.Concurrency.{Atomic, MainQueue, Task};
+import Library.Core.Time.Clock;
+import Library.Image.{Color, Image};
+import Library.System.{Env, File, Path, Process};
+import Library.UI.View.{Canvas, UI, View, Window};
+import NightCurtain.CurtainConfig;
+import NightCurtain.LinuxInputNative;
+
+class LinuxWakeParsers {
+	/// Parses `qdbus org.freedesktop.ScreenSaver /ScreenSaver GetSessionIdleTime` milliseconds, or -1.
+	public static i64 parseIdleMillis(string output) {
+		string trimmed = output.trim();
+		if (trimmed.isEmpty) {
+			return -1;
+		}
+		i64 value = 0;
+		for (i64 i = 0; i < trimmed.length; i += 1) {
+			u8 ch = trimmed.byteAt(i);
+			if (!ASCII.isDigit(ch)) {
+				return -1;
+			}
+			value = value * 10 + i64(ch - '0');
+		}
+		return value;
+	}
+}
+
+i64 computeDeadlineMs(i64 startMs, CurtainConfig config) {
+	i64 limitMs = 0;
+	if (config.maxSeconds > 0) {
+		limitMs = i64(config.maxSeconds) * 1000;
+	}
+	i32 testMs = config.effectiveSelfTestMs();
+	if (testMs > 0) {
+		i64 testLimit = i64(testMs);
+		if (limitMs == 0 || testLimit < limitMs) {
+			limitMs = testLimit;
+		}
+	}
+	return limitMs <= 0 ? 0 : startMs + limitMs;
+}
+
+class DesktopCurtainState {
+	public const i64 startMs;
+	public const i64 armMs;
+	public const f64 moveThresholdPx;
+	public const Atomic<bool> stopFlag = Atomic<bool>(false);
+	public Window? window = null;
+	private bool hasArmedPointer = false;
+	private f64 armedX = 0.0;
+	private f64 armedY = 0.0;
+	private bool dismissed = false;
+
+	public DesktopCurtainState(i64 startMs, CurtainConfig config) {
+		self.startMs = startMs;
+		self.armMs = i64(config.armMs);
+		self.moveThresholdPx = config.moveThresholdPx;
+	}
+
+	public bool isArmed() {
+		return self.armMs <= 0 || Clock.monotonicMillis() - self.startMs >= self.armMs;
+	}
+
+	public void onPointerMove(f64 x, f64 y) {
+		if (self.dismissed) {
+			return;
+		}
+		if (!self.isArmed() || !self.hasArmedPointer) {
+			self.armedX = x;
+			self.armedY = y;
+			self.hasArmedPointer = true;
+			return;
+		}
+		f64 dx = x - self.armedX;
+		f64 dy = y - self.armedY;
+		if (Math.hypot(dx, dy) >= self.moveThresholdPx) {
+			self.dismiss();
+		}
+	}
+
+	@ui public void dismiss() {
+		if (self.dismissed) {
+			return;
+		}
+		self.dismissed = true;
+		self.stopFlag.set(true);
+		self.window?.close();
+	}
+}
+
+/// Target provider selected on Linux via `[[platform.modules]]`.
+public class PlatformCurtain {
+	public static string backendName() {
+		return "linux-curtain";
+	}
+
+	public static bool hasWaylandDesktop() {
+		string display = Env.getOr("WAYLAND_DISPLAY", "");
+		if (display.isEmpty) {
+			return false;
+		}
+		if (display.startsWith("/")) {
+			return File.exists(display);
+		}
+		string runtimeDir = Env.getOr("XDG_RUNTIME_DIR", "");
+		if (runtimeDir.isEmpty) {
+			runtimeDir = f"/run/user/{Process.uid()}";
+		}
+		return File.exists(Path.join(runtimeDir, display));
+	}
+
+	private static i32 runDesktopWayland(CurtainConfig config) {
+		nc_linux_install_signal_handlers();
+		try {
+			i64 startMs = Clock.monotonicMillis();
+			i64 deadlineMs = computeDeadlineMs(startMs, config);
+			i64 armMs = i64(config.armMs);
+			f64 moveThresholdPx = config.moveThresholdPx;
+			DesktopCurtainState state = DesktopCurtainState(startMs, config);
+			Atomic<bool> stopFlag = state.stopFlag;
+			MainQueue<bool> wakeQueue = MainQueue<bool>((_wake) => {
+				state.dismiss();
+			});
+			MainSender<bool> wakeSender = wakeQueue.sender;
+			NcLinuxInputWatch? watch = nc_linux_input_watch_open(false);
+			string qdbusPath = Process.findExecutable("qdbus") || "";
+
+			VoidTask monitor = spawn(() => {
+				bool armed = armMs <= 0;
+				i64 prevIdleMs = -1;
+				i64 lastIdlePollMs = 0;
+				while (!stopFlag.get()) {
+					if (nc_linux_signal_received()) {
+						wakeSender.send(true);
+						return;
+					}
+					i64 now = Clock.monotonicMillis();
+					if (deadlineMs > 0 && now >= deadlineMs) {
+						wakeSender.send(true);
+						return;
+					}
+					if (!armed) {
+						if (now - startMs >= armMs) {
+							armed = true;
+							if (watch != null) {
+								nc_linux_input_watch_drain(watch);
+							}
+						} else {
+							Clock.sleepMillis(25);
+							continue;
+						}
+					}
+					if (watch != null && nc_linux_input_watch_poll_activity(watch, 50, moveThresholdPx)) {
+						wakeSender.send(true);
+						return;
+					}
+					if (!qdbusPath.isEmpty && now - lastIdlePollMs >= 500) {
+						lastIdlePollMs = now;
+						try {
+							ProcessOutput res = Process.run(qdbusPath, ["org.freedesktop.ScreenSaver", "/ScreenSaver", "GetSessionIdleTime"], timeoutMs = 1500);
+							if (res.isSuccess) {
+								i64 idleMs = LinuxWakeParsers.parseIdleMillis(res.stdout);
+								if (idleMs >= 0) {
+									if (prevIdleMs >= 0 && idleMs + 100 < prevIdleMs) {
+										wakeSender.send(true);
+										return;
+									}
+									prevIdleMs = idleMs;
+								}
+							}
+						} catch (IError ignored) {}
+					}
+					if (watch == null) {
+						Clock.sleepMillis(50);
+					}
+				}
+			});
+
+			Image blackPixel = Image.allocate(1, 1);
+			blackPixel.fill(Color.black);
+
+			try {
+				UI.run((_commands) => {
+					View curtain = UI.canvas((canvas) => {
+						canvas.picture(blackPixel, canvas.bounds);
+					}).grow().press((_pointer) => {
+						if (state.isArmed()) {
+							state.dismiss();
+						}
+					}).hover((pointer) => {
+						if (pointer != null) {
+							state.onPointerMove(pointer.at.x, pointer.at.y);
+						}
+					}).wheel((_pointer, dx, dy) => {
+						if (state.isArmed() && (dx != 0.0 || dy != 0.0)) {
+							state.dismiss();
+						}
+					}).key((_pressed) => {
+						if (state.isArmed()) {
+							state.dismiss();
+						}
+						return true;
+					});
+					Window win = UI.window("Night Curtain", 3840.0, 2160.0).body(curtain);
+					state.window = win;
+					return [win];
+				}, atEnd = () => {
+					stopFlag.set(true);
+				});
+			} finally {
+				stopFlag.set(true);
+				monitor.join();
+				wakeQueue.close();
+			}
+			return 0;
+		} finally {
+			nc_linux_restore_signal_handlers();
+		}
+	}
+
+	private static i32 runOverlay(CurtainConfig config) {
+		nc_linux_install_signal_handlers();
+		try {
+			NcGamescopeOverlay? overlay = nc_gamescope_overlay_open();
+			if (overlay == null) {
+				if (config.selfTest) {
+					return PlatformCurtain.runHeadlessTimer(config);
+				}
+				throw StateError("Cannot open the Gamescope or X11 display. Check DISPLAY and XAUTHORITY.");
+			}
+			NcLinuxInputWatch? watch = nc_linux_input_watch_open(true);
+			i64 startMs = Clock.monotonicMillis();
+			i64 deadlineMs = computeDeadlineMs(startMs, config);
+			bool armed = false;
+
+			while (!nc_linux_signal_received()) {
+				if (deadlineMs > 0 && Clock.monotonicMillis() >= deadlineMs) {
+					break;
+				}
+				if (!armed) {
+					if (Clock.monotonicMillis() - startMs < i64(config.armMs)) {
+						Clock.sleepMillis(25);
+						continue;
+					}
+					if (watch != null) {
+						nc_linux_input_watch_drain(watch);
+					}
+					nc_gamescope_overlay_arm(overlay);
+					armed = true;
+				}
+				if (nc_gamescope_overlay_poll_activity(overlay, config.moveThresholdPx)) {
+					break;
+				}
+				if (watch == null) {
+					Clock.sleepMillis(25);
+				} else if (nc_linux_input_watch_poll_activity(watch, 25, config.moveThresholdPx)) {
+					break;
+				}
+			}
+			return 0;
+		} finally {
+			nc_linux_restore_signal_handlers();
+		}
+	}
+
+	private static i32 runHeadlessTimer(CurtainConfig config) {
+		i64 deadlineMs = computeDeadlineMs(Clock.monotonicMillis(), config);
+		while (!nc_linux_signal_received() && Clock.monotonicMillis() < deadlineMs) {
+			Clock.sleepMillis(50);
+		}
+		return 0;
+	}
+
+	public static i32 run(CurtainConfig config) {
+		if (!CurtainConfig.isGamescope(Env.getOr("WAYLAND_DISPLAY", ""), Env.getOr("GAMESCOPE_WAYLAND_DISPLAY", ""), Env.getOr("XDG_CURRENT_DESKTOP", ""), Env.getOr("XDG_SESSION_DESKTOP", "")) && PlatformCurtain.hasWaylandDesktop()) {
+			return PlatformCurtain.runDesktopWayland(config);
+		}
+		return PlatformCurtain.runOverlay(config);
+	}
+}

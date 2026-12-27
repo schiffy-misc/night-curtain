@@ -1,1 +1,0 @@
-{"manifest-hash":"d3243ed1485e570016cb789daa5aebf8fd729738a94b031f65db6f87f2416a76","packages":[{"dependencies":{},"manifest-hash":"32d19fa8ebf602b21ed8ba864cbd793490a53b5a0b064026415ae7c9ea900d0f","name":"night_curtain","source":{"path":"."}}],"root":"night_curtain","schema":3}

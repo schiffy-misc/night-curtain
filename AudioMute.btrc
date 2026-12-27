@@ -1,0 +1,413 @@
+//! Cross-platform RAII system audio mute and exact volume/mute restoration.
+
+import Library.Core.Bytes.ASCII;
+import Library.System.{Env, Process, TargetOS};
+
+/// Active platform audio backend captured before muting.
+public enum AudioBackendKind : i32 {
+	None = 0,
+	MacOS = 1,
+	Wpctl = 2,
+	Pactl = 3,
+}
+
+/// Exact audio volume and mute state captured before silencing output.
+public class AudioSnapshot {
+	public AudioBackendKind backend;
+	public bool hasVolume;
+	public i32 volumePercent;
+	public bool hasAlertVolume;
+	public i32 alertVolumePercent;
+	public string volumeScalar;
+	public bool hasMuted;
+	public bool muted;
+
+	public AudioSnapshot(
+		AudioBackendKind backend,
+		bool hasVolume,
+		i32 volumePercent,
+		string volumeScalar,
+		bool hasMuted,
+		bool muted,
+		bool hasAlertVolume = false,
+		i32 alertVolumePercent = 0,
+	) {
+		self.backend = backend;
+		self.hasVolume = hasVolume;
+		self.volumePercent = volumePercent;
+		self.hasAlertVolume = hasAlertVolume;
+		self.alertVolumePercent = alertVolumePercent;
+		self.volumeScalar = volumeScalar;
+		self.hasMuted = hasMuted;
+		self.muted = muted;
+	}
+
+	/// Parses `osascript -e 'get volume settings'` output on macOS.
+	///
+	/// Handles `output volume:100, ..., alert volume:100, output muted:true|false|missing value`.
+	public static AudioSnapshot? parseMacVolumeSettings(string output) {
+		if (output.isEmpty) {
+			return null;
+		}
+		bool hasVolume = false;
+		i32 volumePercent = 0;
+		bool hasAlertVolume = false;
+		i32 alertVolumePercent = 0;
+		bool hasMuted = false;
+		bool muted = false;
+		bool recognized = false;
+		for part in output.split(",") {
+			string entry = part.trim();
+			i64 colon = entry.indexOf(":");
+			if (colon < 0) {
+				continue;
+			}
+			string key = entry.slice(0, colon).trim().toLowerASCII();
+			string value = entry.sliceFrom(colon + 1).trim().toLowerASCII();
+			if (key == "output volume") {
+				recognized = true;
+				if (value != "missing value" && AudioSnapshot.isUnsignedInteger(value)) {
+					i64? parsed = value.parseI64();
+					if (parsed != null) {
+						hasVolume = true;
+						volumePercent = i32(Math.clamp(parsed, 0, 100));
+					}
+				}
+			} else if (key == "alert volume") {
+				recognized = true;
+				if (value != "missing value" && AudioSnapshot.isUnsignedInteger(value)) {
+					i64? parsed = value.parseI64();
+					if (parsed != null) {
+						hasAlertVolume = true;
+						alertVolumePercent = i32(Math.clamp(parsed, 0, 100));
+					}
+				}
+			} else if (key == "output muted") {
+				recognized = true;
+				if (value == "true") {
+					hasMuted = true;
+					muted = true;
+				} else if (value == "false") {
+					hasMuted = true;
+					muted = false;
+				}
+			}
+		}
+
+		if (!recognized || (!hasVolume && !hasAlertVolume && !hasMuted)) {
+			return null;
+		}
+		return AudioSnapshot(AudioBackendKind.MacOS, hasVolume, volumePercent, "", hasMuted, muted, hasAlertVolume, alertVolumePercent);
+	}
+
+	/// Parses `wpctl get-volume @DEFAULT_AUDIO_SINK@` output on PipeWire/WirePlumber.
+	///
+	/// Handles `Volume: 0.45` and `Volume: 0.45 [MUTED]`.
+	public static AudioSnapshot? parseWpctlVolume(string output) {
+		string trimmed = output.trim();
+		if (!trimmed.startsWith("Volume:")) {
+			return null;
+		}
+		string rest = trimmed.sliceFrom(7).trim();
+		if (rest.isEmpty) {
+			return null;
+		}
+
+		bool muted = rest.contains("[MUTED]");
+		i64 space = rest.indexOf(" ");
+		string scalar = space >= 0 ? rest.slice(0, space).trim() : rest;
+		if (!AudioSnapshot.isUnsignedDecimal(scalar)) {
+			return null;
+		}
+
+		f64? ratio = scalar.parseF64();
+		if (ratio == null || !Math.isFinite(ratio) || ratio < 0.0 || ratio > 2.0) {
+			return null;
+		}
+		i32 percent = i32(Math.round(ratio * 100.0));
+		return AudioSnapshot(AudioBackendKind.Wpctl, true, percent, scalar, true, muted);
+	}
+
+	/// Parses `pactl get-sink-mute @DEFAULT_SINK@` output: 1 muted, 0 unmuted, -1 invalid.
+	public static i32 parsePactlMute(string output) {
+		string lower = output.trim().toLowerASCII();
+		if (!lower.startsWith("mute:")) {
+			return -1;
+		}
+		string value = lower.sliceFrom(5).trim();
+		if (value == "yes") {
+			return 1;
+		}
+		if (value == "no") {
+			return 0;
+		}
+		return -1;
+	}
+
+	/// Parses the first channel percentage from `pactl get-sink-volume @DEFAULT_SINK@`, or -1.
+	public static i32 parsePactlVolumePercent(string output) {
+		if (output.isEmpty) {
+			return -1;
+		}
+		i64 percentPos = output.indexOf("%");
+		if (percentPos <= 0) {
+			return -1;
+		}
+		i64 start = percentPos - 1;
+		while (start >= 0 && ASCII.isDigit(output.byteAt(start))) {
+			start -= 1;
+		}
+		i64 digitsStart = start + 1;
+		if (digitsStart >= percentPos) {
+			return -1;
+		}
+		string digits = output.slice(digitsStart, percentPos);
+		i64? value = digits.parseI64();
+		if (value == null || value < 0 || value > 200) {
+			return -1;
+		}
+		return i32(value);
+	}
+
+	/// Combines `pactl` mute and volume query outputs into a snapshot.
+	public static AudioSnapshot? parsePactlStatus(string muteOutput, string volumeOutput) {
+		i32 muteState = AudioSnapshot.parsePactlMute(muteOutput);
+		i32 volumePercent = AudioSnapshot.parsePactlVolumePercent(volumeOutput);
+		if (muteState < 0 || volumePercent < 0) {
+			return null;
+		}
+		return AudioSnapshot(AudioBackendKind.Pactl, true, volumePercent, "", true, muteState == 1);
+	}
+
+	public static bool isUnsignedInteger(string text) {
+		if (text.isEmpty) {
+			return false;
+		}
+		for (i64 i = 0; i < text.length; i += 1) {
+			if (!ASCII.isDigit(text.byteAt(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	public static bool isUnsignedDecimal(string text) {
+		if (text.isEmpty) {
+			return false;
+		}
+		i64 digits = 0;
+		i64 dots = 0;
+		for (i64 i = 0; i < text.length; i += 1) {
+			u8 ch = text.byteAt(i);
+			if (ASCII.isDigit(ch)) {
+				digits += 1;
+			} else if (ch == '.') {
+				dots += 1;
+				if (dots > 1) {
+					return false;
+				}
+			} else {
+				return false;
+			}
+		}
+		return digits > 0;
+	}
+}
+
+/// Platform audio control seam so tests can verify RAII restore invariants deterministically.
+public interface IAudioController {
+	AudioSnapshot? capture();
+	bool mute(AudioSnapshot snapshot);
+	bool restore(AudioSnapshot snapshot);
+}
+
+/// Live OS audio controller for macOS (`osascript`) and Linux (`wpctl` / `pactl`).
+public class SystemAudioController implements IAudioController {
+	public SystemAudioController() {}
+
+	private Map<string, string>? linuxSessionEnv() {
+		if (Env.has("XDG_RUNTIME_DIR")) {
+			return null;
+		}
+		Map<string, string> env = {};
+		env["XDG_RUNTIME_DIR"] = f"/run/user/{Process.uid()}";
+		return env;
+	}
+
+	private static ProcessOutput? runSafe(string program, Vector<string> args, Map<string, string>? env = null) {
+		try {
+			return Process.run(program, args, env = env, timeoutMs = 3000);
+		} catch (IError ignored) {
+			return null;
+		}
+	}
+
+	public AudioSnapshot? capture() {
+		TargetOS os = PlatformInfo.current().target;
+		if (os == TargetOS.MacOS) {
+			ProcessOutput? res = SystemAudioController.runSafe("osascript", ["-e", "get volume settings"]);
+			if (res == null || !res.isSuccess) {
+				return null;
+			}
+			return AudioSnapshot.parseMacVolumeSettings(res.stdout.trim());
+		}
+		if (os == TargetOS.Linux) {
+			Map<string, string>? env = self.linuxSessionEnv();
+			if (Process.findExecutable("wpctl") != null) {
+				ProcessOutput? res = SystemAudioController.runSafe("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], env);
+				if (res != null && res.isSuccess) {
+					AudioSnapshot? parsed = AudioSnapshot.parseWpctlVolume(res.stdout.trim());
+					if (parsed != null) {
+						return parsed;
+					}
+				}
+			}
+			if (Process.findExecutable("pactl") != null) {
+				ProcessOutput? muteRes = SystemAudioController.runSafe("pactl", ["get-sink-mute", "@DEFAULT_SINK@"], env);
+				ProcessOutput? volRes = SystemAudioController.runSafe("pactl", ["get-sink-volume", "@DEFAULT_SINK@"], env);
+				if (muteRes != null && volRes != null && muteRes.isSuccess && volRes.isSuccess) {
+					return AudioSnapshot.parsePactlStatus(muteRes.stdout.trim(), volRes.stdout.trim());
+				}
+			}
+		}
+		return null;
+	}
+
+	public bool mute(AudioSnapshot snapshot) {
+		if (snapshot.backend == AudioBackendKind.MacOS) {
+			// Set output muted inside a try block for DACs whose mute control is missing value, zero output volume,
+			// and also zero alert volume so system notification sounds stay silent on fixed-gain interfaces.
+			Vector<string> args = ["-e", "try\nset volume output muted true\nend try"];
+			if (snapshot.hasVolume) {
+				args.push("-e");
+				args.push("set volume output volume 0");
+			}
+			if (snapshot.hasAlertVolume) {
+				args.push("-e");
+				args.push("set volume alert volume 0");
+			}
+			ProcessOutput? res = SystemAudioController.runSafe("osascript", args);
+			return res != null && res.isSuccess;
+		}
+		if (snapshot.backend == AudioBackendKind.Wpctl) {
+			ProcessOutput? res = SystemAudioController.runSafe("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "1"], self.linuxSessionEnv());
+			return res != null && res.isSuccess;
+		}
+		if (snapshot.backend == AudioBackendKind.Pactl) {
+			ProcessOutput? res = SystemAudioController.runSafe("pactl", ["set-sink-mute", "@DEFAULT_SINK@", "1"], self.linuxSessionEnv());
+			return res != null && res.isSuccess;
+		}
+		return false;
+	}
+
+	public bool restore(AudioSnapshot snapshot) {
+		if (snapshot.backend == AudioBackendKind.MacOS) {
+			// Restore volume and alert volume first, then mute flag: setting output volume can clear mute on macOS.
+			Vector<string> args = [];
+			if (snapshot.hasVolume) {
+				args.push("-e");
+				args.push(f"set volume output volume {snapshot.volumePercent}");
+			}
+			if (snapshot.hasAlertVolume) {
+				args.push("-e");
+				args.push(f"set volume alert volume {snapshot.alertVolumePercent}");
+			}
+			if (snapshot.hasMuted) {
+				args.push("-e");
+				args.push(snapshot.muted ? "set volume output muted true" : "set volume output muted false");
+			} else {
+				args.push("-e");
+				args.push("try\nset volume output muted false\nend try");
+			}
+			if (args.isEmpty) {
+				return true;
+			}
+			ProcessOutput? res = SystemAudioController.runSafe("osascript", args);
+			return res != null && res.isSuccess;
+		}
+		if (snapshot.backend == AudioBackendKind.Wpctl) {
+			Map<string, string>? env = self.linuxSessionEnv();
+			bool ok = true;
+			if (!snapshot.volumeScalar.isEmpty) {
+				ProcessOutput? volRes = SystemAudioController.runSafe("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", snapshot.volumeScalar], env);
+				if (volRes == null || !volRes.isSuccess) {
+					ok = false;
+				}
+			}
+			string muteFlag = snapshot.muted ? "1" : "0";
+			ProcessOutput? muteRes = SystemAudioController.runSafe("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", muteFlag], env);
+			return ok && muteRes != null && muteRes.isSuccess;
+		}
+		if (snapshot.backend == AudioBackendKind.Pactl) {
+			Map<string, string>? env = self.linuxSessionEnv();
+			bool ok = true;
+			if (snapshot.hasVolume) {
+				ProcessOutput? volRes = SystemAudioController.runSafe("pactl", ["set-sink-volume", "@DEFAULT_SINK@", f"{snapshot.volumePercent}%"], env);
+				if (volRes == null || !volRes.isSuccess) {
+					ok = false;
+				}
+			}
+			string muteFlag = snapshot.muted ? "1" : "0";
+			ProcessOutput? muteRes = SystemAudioController.runSafe("pactl", ["set-sink-mute", "@DEFAULT_SINK@", muteFlag], env);
+			return ok && muteRes != null && muteRes.isSuccess;
+		}
+		return true;
+	}
+}
+
+/// RAII audio silencer that restores the exact pre-curtain volume and mute state on exit.
+public class AudioMuter {
+	private const IAudioController controller;
+	private const AudioSnapshot? saved;
+	private const bool active;
+	private bool restored;
+
+	private AudioMuter(IAudioController controller, AudioSnapshot? saved, bool active) {
+		self.controller = controller;
+		self.saved = saved;
+		self.active = active;
+		self.restored = !active;
+	}
+
+	/// Captures current audio settings and mutes output when `enabled` is true.
+	public static AudioMuter acquire(bool enabled, IAudioController? controller = null) {
+		IAudioController resolved = controller == null ? SystemAudioController() : controller;
+		if (!enabled) {
+			return AudioMuter(resolved, null, false);
+		}
+		AudioSnapshot? snapshot = resolved.capture();
+		if (snapshot == null) {
+			return AudioMuter(resolved, null, false);
+		}
+		if (!resolved.mute(snapshot)) {
+			return AudioMuter(resolved, null, false);
+		}
+		return AudioMuter(resolved, snapshot, true);
+	}
+
+	public bool isActive() {
+		return self.active && !self.restored;
+	}
+
+	public AudioSnapshot? snapshot() {
+		return self.saved;
+	}
+
+	/// Idempotently restores the captured volume and mute state.
+	@noThrow public void restore() {
+		if (!self.active || self.restored) {
+			return;
+		}
+		self.restored = true;
+		AudioSnapshot? snapshot = self.saved;
+		if (snapshot != null) {
+			try {
+				self.controller.restore(snapshot);
+			} catch (IError ignored) {}
+		}
+	}
+
+	~AudioMuter() {
+		self.restore();
+	}
+}

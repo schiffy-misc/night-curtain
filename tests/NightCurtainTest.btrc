@@ -1,0 +1,386 @@
+//! Unit tests for night-curtain CLI config, audio parsers, gamepad wake logic, and RAII invariants.
+
+import Library.System.Process;
+import Library.Testing.{Expect, Test};
+import NightCurtain.{AudioMute, CurtainConfig, GamepadTestNative, SleepGuard};
+
+class FakeAudioController implements IAudioController {
+	public AudioSnapshot? initial;
+	public bool failMute;
+	public i64 captureCount = 0;
+	public i64 muteCount = 0;
+	public i64 restoreCount = 0;
+	public AudioSnapshot? lastRestored = null;
+
+	public FakeAudioController(AudioSnapshot? initial, bool failMute = false) {
+		self.initial = initial;
+		self.failMute = failMute;
+	}
+
+	public AudioSnapshot? capture() {
+		self.captureCount += 1;
+		return self.initial;
+	}
+
+	public bool mute(AudioSnapshot _snapshot) {
+		self.muteCount += 1;
+		return !self.failMute;
+	}
+
+	public bool restore(AudioSnapshot snapshot) {
+		self.restoreCount += 1;
+		self.lastRestored = snapshot;
+		return true;
+	}
+}
+
+@test void cliDefaultsAndFlags() {
+	CurtainConfig defaults = CurtainConfig.parse([]);
+	Expect.isFalse(defaults.helpRequested);
+	Expect.equal(defaults.armMs, 2500, "default armMs");
+	Expect.near(defaults.moveThresholdPx, 12.0, 0.0001, "default moveThresholdPx");
+	Expect.equal(defaults.maxSeconds, 0, "default maxSeconds");
+	Expect.isTrue(defaults.muteAudio, "default muteAudio");
+	Expect.isTrue(defaults.sleepGuard, "default sleepGuard");
+	Expect.isFalse(defaults.selfTest, "default selfTest");
+	Expect.equal(defaults.effectiveSelfTestMs(), 0, "default effectiveSelfTestMs");
+
+	CurtainConfig custom = CurtainConfig.parse([
+		"--arm-ms",
+		"400",
+		"--move-px=24.5",
+		"--max-seconds",
+		"15",
+		"--no-mute",
+		"--no-sleep-guard",
+		"--self-test",
+	]);
+	Expect.equal(custom.armMs, 400);
+	Expect.near(custom.moveThresholdPx, 24.5, 0.0001);
+	Expect.equal(custom.maxSeconds, 15);
+	Expect.isFalse(custom.muteAudio);
+	Expect.isFalse(custom.sleepGuard);
+	Expect.isTrue(custom.selfTest);
+	Expect.equal(custom.effectiveSelfTestMs(), 15000);
+
+	CurtainConfig bareSelfTest = CurtainConfig.parse(["--self-test"]);
+	Expect.equal(bareSelfTest.effectiveSelfTestMs(), 1000);
+
+	CurtainConfig help = CurtainConfig.parse(["--help"]);
+	Expect.isTrue(help.helpRequested);
+	Expect.contains(help.helpText, "--arm-ms");
+	Expect.contains(help.helpText, "--move-px");
+	Expect.contains(help.helpText, "--self-test");
+}
+
+@test void cliValidationBounds() {
+	Expect.throws(() => {
+		CurtainConfig.parse(["--unknown-flag"]);
+	}, "unknown option");
+	Expect.throws(() => {
+		CurtainConfig.parse(["unexpected-pos"]);
+	}, "unexpected argument");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--arm-ms", "-1"]);
+	}, "--arm-ms");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--arm-ms", "60001"]);
+	}, "--arm-ms");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--arm-ms", "200ms"]);
+	}, "--arm-ms");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--move-px", "0.5"]);
+	}, "--move-px");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--move-px", "501"]);
+	}, "--move-px");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--move-px", "12.3.4"]);
+	}, "--move-px");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--max-seconds", "-5"]);
+	}, "--max-seconds");
+	Expect.throws(() => {
+		CurtainConfig.parse(["--max-seconds", "86401"]);
+	}, "--max-seconds");
+}
+
+@test void macVolumeParser() {
+	AudioSnapshot unmuted = Expect.notNull(AudioSnapshot.parseMacVolumeSettings("output volume:72, input volume:14, alert volume:85, output muted:false"), "unmuted mac settings");
+	Expect.equal(unmuted.backend, AudioBackendKind.MacOS);
+	Expect.isTrue(unmuted.hasVolume);
+	Expect.equal(unmuted.volumePercent, 72);
+	Expect.isTrue(unmuted.hasAlertVolume);
+	Expect.equal(unmuted.alertVolumePercent, 85);
+	Expect.isTrue(unmuted.hasMuted);
+	Expect.isFalse(unmuted.muted);
+
+	AudioSnapshot muted = Expect.notNull(AudioSnapshot.parseMacVolumeSettings("output volume:35, input volume:0, alert volume:50, output muted:true"), "muted mac settings");
+	Expect.equal(muted.volumePercent, 35);
+	Expect.isTrue(muted.hasMuted);
+	Expect.isTrue(muted.muted);
+
+	AudioSnapshot missingMute = Expect.notNull(AudioSnapshot.parseMacVolumeSettings("output volume:100, input volume:14, alert volume:100, output muted:missing value"), "missing mute mac settings");
+	Expect.isTrue(missingMute.hasVolume);
+	Expect.equal(missingMute.volumePercent, 100);
+	Expect.isFalse(missingMute.hasMuted);
+	Expect.isFalse(missingMute.muted);
+
+	Expect.isTrue(AudioSnapshot.parseMacVolumeSettings("unrelated text") == null, "invalid mac output");
+	Expect.isTrue(AudioSnapshot.parseMacVolumeSettings("output volume:missing value, output muted:missing value") == null, "all missing mac output");
+}
+
+@test void linuxAudioParsers() {
+	AudioSnapshot wpUnmuted = Expect.notNull(AudioSnapshot.parseWpctlVolume("Volume: 0.65"), "wpctl unmuted");
+	Expect.equal(wpUnmuted.backend, AudioBackendKind.Wpctl);
+	Expect.equal(wpUnmuted.volumeScalar, "0.65");
+	Expect.equal(wpUnmuted.volumePercent, 65);
+	Expect.isFalse(wpUnmuted.muted);
+
+	AudioSnapshot wpMuted = Expect.notNull(AudioSnapshot.parseWpctlVolume("Volume: 0.00 [MUTED]\n"), "wpctl muted");
+	Expect.equal(wpMuted.volumeScalar, "0.00");
+	Expect.equal(wpMuted.volumePercent, 0);
+	Expect.isTrue(wpMuted.muted);
+
+	Expect.isTrue(AudioSnapshot.parseWpctlVolume("Translate ID error: '-1' is not a valid ID") == null, "wpctl error output");
+
+	Expect.equal(AudioSnapshot.parsePactlMute("Mute: yes\n"), 1);
+	Expect.equal(AudioSnapshot.parsePactlMute("Mute: no"), 0);
+	Expect.equal(AudioSnapshot.parsePactlMute("bad"), -1);
+
+	string pactlVol = "Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: 32768 /  50% / -18.06 dB";
+	Expect.equal(AudioSnapshot.parsePactlVolumePercent(pactlVol), 50);
+
+	AudioSnapshot pactlSnap = Expect.notNull(AudioSnapshot.parsePactlStatus("Mute: yes", pactlVol), "pactl snapshot");
+	Expect.equal(pactlSnap.backend, AudioBackendKind.Pactl);
+	Expect.equal(pactlSnap.volumePercent, 50);
+	Expect.isTrue(pactlSnap.muted);
+}
+
+@test void audioMuterRaiiRestoreInvariants() {
+	// 1. Automatic scope-exit restoration preserves exact volume and mute state.
+	AudioSnapshot original = AudioSnapshot(AudioBackendKind.MacOS, true, 63, "", true, false);
+	FakeAudioController fake = FakeAudioController(original);
+	{
+		AudioMuter muter = AudioMuter.acquire(true, fake);
+		Expect.isTrue(muter.isActive());
+		Expect.equal(fake.captureCount, 1);
+		Expect.equal(fake.muteCount, 1);
+		Expect.equal(fake.restoreCount, 0);
+	}
+	Expect.equal(fake.restoreCount, 1, "destructor restores once");
+	AudioSnapshot restored = Expect.notNull(fake.lastRestored, "restored snapshot recorded");
+	Expect.equal(restored.volumePercent, 63);
+	Expect.isFalse(restored.muted);
+
+	// 2. Explicit restore is idempotent and preserves previously muted state.
+	AudioSnapshot prevMuted = AudioSnapshot(AudioBackendKind.Wpctl, true, 40, "0.40", true, true);
+	FakeAudioController fakeMuted = FakeAudioController(prevMuted);
+	{
+		AudioMuter muter = AudioMuter.acquire(true, fakeMuted);
+		muter.restore();
+		muter.restore();
+		Expect.isFalse(muter.isActive());
+	}
+	Expect.equal(fakeMuted.restoreCount, 1, "idempotent restore");
+	AudioSnapshot restoredMuted = Expect.notNull(fakeMuted.lastRestored);
+	Expect.equal(restoredMuted.volumeScalar, "0.40");
+	Expect.isTrue(restoredMuted.muted);
+
+	// 3. Exception unwinding still runs RAII restoration.
+	FakeAudioController unwindFake = FakeAudioController(AudioSnapshot(AudioBackendKind.MacOS, true, 88, "", false, false));
+	bool caught = false;
+	try {
+		AudioMuter muter = AudioMuter.acquire(true, unwindFake);
+		Expect.isTrue(muter.isActive());
+		throw StateError("simulated curtain failure");
+	} catch (StateError err) {
+		caught = err.message() == "simulated curtain failure";
+	}
+	Expect.isTrue(caught);
+	Expect.equal(unwindFake.restoreCount, 1, "restored during exception unwind");
+
+	// 4. Disabled muter never touches the audio backend.
+	FakeAudioController disabledFake = FakeAudioController(original);
+	{
+		AudioMuter muter = AudioMuter.acquire(false, disabledFake);
+		Expect.isFalse(muter.isActive());
+	}
+	Expect.equal(disabledFake.captureCount, 0);
+	Expect.equal(disabledFake.muteCount, 0);
+	Expect.equal(disabledFake.restoreCount, 0);
+}
+
+@test void gamescopeSelection() {
+	Expect.isTrue(CurtainConfig.isGamescope("gamescope-wl", "", "", ""), "Game Mode has a live Wayland display");
+	Expect.isTrue(CurtainConfig.isGamescope("/run/user/1000/gamescope-0", "", "", ""), "absolute Wayland socket");
+	Expect.isTrue(CurtainConfig.isGamescope("wayland-0", "gamescope-0", "", ""), "nested session");
+	Expect.isTrue(CurtainConfig.isGamescope("wayland-1", "", "Gamescope:Steam", ""), "desktop identifier");
+	Expect.isTrue(CurtainConfig.isGamescope("", "", "", "gamescope"), "session identifier");
+	Expect.isFalse(CurtainConfig.isGamescope("wayland-0", "", "KDE", "plasma"), "desktop mode");
+}
+
+@test void gamepadWake() {
+	for (i32 code = 0x130; code <= 0x13e; code += 1) {
+		Expect.isTrue(nc_test_button_cycle(code), "face buttons, shoulders, menu and thumbsticks");
+	}
+	for (i32 code = 0x220; code <= 0x223; code += 1) {
+		Expect.isTrue(nc_test_button_cycle(code), "D-pad keys");
+	}
+	Expect.isTrue(nc_test_axis(-1, 1, 0, -1), "digital D-pad left");
+	Expect.isTrue(nc_test_axis(-1, 1, 0, 1), "digital D-pad right");
+	Expect.isTrue(nc_test_axis(0, 255, 0, 32), "Xbox trigger");
+	Expect.isTrue(nc_test_axis(0, 32767, 0, 4096), "Deck trigger");
+	Expect.isTrue(nc_test_axis(-32767, 32767, 300, -5000), "stick travel");
+	Expect.isFalse(nc_test_axis(-32767, 32767, 300, 450), "stick noise");
+	Expect.isTrue(nc_test_held_at_launch(), "wait for a fresh press");
+	Expect.isTrue(nc_test_deck_report(8, 128, 64), "Deck A");
+	Expect.isTrue(nc_test_deck_report(9, 32, 64), "Deck Steam button");
+	Expect.isTrue(nc_test_deck_report(9, 1, 64), "Deck D-pad");
+	Expect.isTrue(nc_test_deck_report(13, 2, 64), "Deck grip");
+	Expect.isTrue(nc_test_deck_report(45, 16, 64), "Deck left trigger");
+	Expect.isTrue(nc_test_deck_report(55, 224, 64), "Deck right stick");
+	Expect.isFalse(nc_test_deck_report(8, 32, 30), "truncated HID packet");
+	Expect.isFalse(nc_test_deck_report(4, 32, 64), "sequence counter");
+	Expect.isFalse(nc_test_deck_report(27, 127, 64), "accelerometer");
+	Expect.isFalse(nc_test_deck_report(49, 1, 64), "stick drift");
+}
+
+@test void sleepGuardPlanningAndLifecycle() {
+	SleepGuardCommand macCmd = Expect.notNull(SleepGuardCommand.forPlatform(true, false, 4242), "macOS sleep guard command");
+	Expect.equal(macCmd.executable, "caffeinate");
+	Expect.equal(macCmd.arguments.length, 5);
+	Expect.equal(macCmd.arguments[0], "-i");
+	Expect.equal(macCmd.arguments[1], "-s");
+	Expect.equal(macCmd.arguments[2], "-d");
+	Expect.equal(macCmd.arguments[3], "-w");
+	Expect.equal(macCmd.arguments[4], "4242");
+	Expect.equal(macCmd.userUnit, "");
+
+	SleepGuardCommand linuxCmd = Expect.notNull(SleepGuardCommand.forPlatform(false, true, 4242), "Linux sleep guard command");
+	Expect.equal(linuxCmd.executable, "systemd-inhibit");
+	Expect.equal(linuxCmd.arguments[0], "--what=idle");
+	Expect.equal(linuxCmd.userUnit, "");
+
+	SleepGuardCommand userMgrCmd = SleepGuardCommand.linuxUserManager(4242);
+	Expect.equal(userMgrCmd.executable, "systemd-run");
+	Expect.equal(userMgrCmd.userUnit, "night-curtain-sleep-guard-4242.service");
+	Expect.equal(userMgrCmd.arguments[0], "--user");
+	Expect.equal(userMgrCmd.arguments[1], "--wait");
+	Expect.equal(userMgrCmd.arguments[2], "--collect");
+	Expect.equal(userMgrCmd.arguments[3], "--quiet");
+	Expect.equal(userMgrCmd.arguments[4], "--unit=night-curtain-sleep-guard-4242");
+	Expect.equal(userMgrCmd.arguments[5], "--");
+	Expect.equal(userMgrCmd.arguments[6], "systemd-inhibit");
+	Expect.equal(userMgrCmd.arguments[7], "--what=idle");
+	Expect.equal(userMgrCmd.arguments[10], "--mode=block");
+
+	// The direct and SSH fallback paths must both allow explicit suspend.
+	Vector<SleepGuardCommand> macCandidates = SleepGuardCommand.candidatesForPlatform(true, false, 4242);
+	Expect.equal(macCandidates.length, 1, "macOS candidate count");
+	Expect.equal(macCandidates[0].executable, "caffeinate");
+
+	Vector<SleepGuardCommand> linuxCandidates = SleepGuardCommand.candidatesForPlatform(false, true, 4242, "/usr/bin/systemd-inhibit");
+	Expect.equal(linuxCandidates.length, 2, "Linux candidate count");
+	Expect.equal(linuxCandidates[0].executable, "systemd-inhibit");
+	for candidate in linuxCandidates {
+		i64 whatCount = 0;
+		for arg in candidate.arguments {
+			if (arg.startsWith("--what")) {
+				Expect.equal(arg, "--what=idle", "Steam must be able to complete a suspend");
+				whatCount += 1;
+			}
+		}
+		Expect.equal(whatCount, 1, "never inherit the systemd-inhibit default sleep lock");
+	}
+	Expect.equal(linuxCandidates[1].executable, "systemd-run");
+	Expect.equal(linuxCandidates[1].arguments[0], "--user");
+	Expect.equal(linuxCandidates[1].arguments[6], "/usr/bin/systemd-inhibit");
+	Expect.equal(linuxCandidates[1].userUnit, "night-curtain-sleep-guard-4242.service");
+
+	Expect.equal(SleepGuardCommand.candidatesForPlatform(false, false, 1).length, 0, "unsupported platform candidates");
+	Expect.isTrue(SleepGuardCommand.forPlatform(false, false, 1) == null, "unsupported platform command");
+
+	// Disabled guard starts no process.
+	SleepGuard disabled = SleepGuard.acquire(false);
+	try {
+		Expect.isFalse(disabled.isActive());
+		Expect.equal(disabled.pid(), -1);
+	} finally {
+		disabled.close();
+	}
+
+	// Live RAII child process terminates cleanly on stop and on scope exit.
+	string sleepBin = Expect.notNull(Process.findExecutable("sleep"), "sleep binary present");
+	SleepGuard guard = SleepGuard.startCommand(sleepBin, ["30"]);
+	try {
+		Expect.isTrue(guard.isActive(), "background guard running");
+		Expect.isTrue(guard.pid() > 0, "positive child pid");
+		guard.stop();
+		Expect.isFalse(guard.isActive(), "stopped after stop");
+		guard.stop();
+	} finally {
+		guard.close();
+	}
+}
+
+@test void sleepGuardFallbackOrder() {
+	string sleepBin = Expect.notNull(Process.findExecutable("sleep"), "sleep present");
+	string shBin = Expect.notNull(Process.findExecutable("sh"), "sh present");
+	string falseBin = Expect.notNull(Process.findExecutable("false"), "false present");
+
+	// Primary exits immediately and the user manager path takes over.
+	SleepGuard g1 = SleepGuard.acquireFromCandidates([
+		SleepGuardCommand(falseBin, []),
+		SleepGuardCommand(shBin, ["-c", "sleep 30"]),
+		SleepGuardCommand(sleepBin, ["30"]),
+	], stabilityChecks = 5, pollStepMs = 15);
+	try {
+		Expect.isTrue(g1.isActive(), "second candidate promoted");
+		Expect.equal(g1.executable(), shBin, "second candidate selected");
+		g1.stop();
+		Expect.isFalse(g1.isActive());
+	} finally {
+		g1.close();
+	}
+
+	// Primary exits immediately and second candidate is unavailable -> falls back to third candidate.
+	SleepGuard g2 = SleepGuard.acquireFromCandidates([
+		SleepGuardCommand(falseBin, []),
+		SleepGuardCommand("/nonexistent/night-curtain-systemd-run", ["--user"]),
+		SleepGuardCommand(sleepBin, ["30"]),
+	], stabilityChecks = 5, pollStepMs = 15);
+	try {
+		Expect.isTrue(g2.isActive(), "third candidate active when second missing");
+		Expect.equal(g2.executable(), sleepBin, "third candidate selected when second missing");
+	} finally {
+		g2.close();
+	}
+
+	// Primary and second candidate both exit immediately -> falls back to third candidate.
+	SleepGuard g3 = SleepGuard.acquireFromCandidates([
+		SleepGuardCommand(falseBin, []),
+		SleepGuardCommand(falseBin, []),
+		SleepGuardCommand(sleepBin, ["30"]),
+	], stabilityChecks = 5, pollStepMs = 15);
+	try {
+		Expect.isTrue(g3.isActive(), "third candidate active when first two fail");
+		Expect.equal(g3.executable(), sleepBin, "third candidate selected when first two fail");
+	} finally {
+		g3.close();
+	}
+
+	// Primary stays alive -> selected directly without launching later candidates.
+	SleepGuard g4 = SleepGuard.acquireFromCandidates([
+		SleepGuardCommand(sleepBin, ["30"]),
+		SleepGuardCommand(shBin, ["-c", "sleep 30"]),
+		SleepGuardCommand(falseBin, []),
+	], stabilityChecks = 3, pollStepMs = 15);
+	try {
+		Expect.isTrue(g4.isActive(), "primary stays selected");
+		Expect.equal(g4.executable(), sleepBin, "primary executable kept");
+	} finally {
+		g4.close();
+	}
+}

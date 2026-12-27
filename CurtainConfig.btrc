@@ -1,0 +1,205 @@
+//! Command-line configuration and bounds validation for night-curtain.
+
+import Library.Core.Bytes.ASCII;
+
+const string USAGE_TEXT = "Usage: night-curtain [options]\n\nCover the display in black, mute audio and inhibit idle sleep until the next input.\n\nOptions:\n  --arm-ms MS         Grace period in milliseconds before input dismisses (0..60000, default 2500)\n  --move-px PX        Pointer movement in pixels required to dismiss (1..500, default 12)\n  --max-seconds SEC   Optional hard timeout in seconds (0..86400, 0 disables)\n  --no-mute           Leave system audio volume and mute state unchanged\n  --no-sleep-guard    Allow idle sleep while the curtain is active\n  --self-test         Activate briefly, verify clean auto-exit, and restore all system state\n  -h, --help          Show this help text";
+
+/// Validated runtime options for a night-curtain session.
+public class CurtainConfig {
+	public i32 armMs;
+	public f64 moveThresholdPx;
+	public i32 maxSeconds;
+	public bool muteAudio;
+	public bool sleepGuard;
+	public bool selfTest;
+	public bool helpRequested;
+	public string helpText;
+
+	public CurtainConfig(
+		i32 armMs = 2500,
+		f64 moveThresholdPx = 12.0,
+		i32 maxSeconds = 0,
+		bool muteAudio = true,
+		bool sleepGuard = true,
+		bool selfTest = false,
+		bool helpRequested = false,
+		string helpText = "",
+	) {
+		self.armMs = armMs;
+		self.moveThresholdPx = moveThresholdPx;
+		self.maxSeconds = maxSeconds;
+		self.muteAudio = muteAudio;
+		self.sleepGuard = sleepGuard;
+		self.selfTest = selfTest;
+		self.helpRequested = helpRequested;
+		self.helpText = helpText;
+	}
+
+	/// Game Mode can advertise a live Wayland socket as well as XWayland.
+	/// Only the latter can mark this surface as a Gamescope external overlay.
+	public static bool isGamescope(string wayland, string gamescope, string desktop, string session) {
+		return !gamescope.isEmpty || wayland.startsWith("gamescope-") || wayland.contains("/gamescope-") || desktop.toLowerASCII().contains("gamescope") || session.toLowerASCII() == "gamescope";
+	}
+
+	/// Effective auto-exit duration in milliseconds for `--self-test` mode, or 0 when disabled.
+	public i32 effectiveSelfTestMs() {
+		if (!self.selfTest) {
+			return 0;
+		}
+		if (self.maxSeconds > 0) {
+			i64 millis = i64(self.maxSeconds) * 1000;
+			return millis > 2147483647 ? 2147483647 : i32(millis);
+		}
+		return 1000;
+	}
+
+	/// Parses and validates command-line arguments (without argv[0]).
+	public static CurtainConfig parse(Vector<string> args) {
+		string armRaw = "2500";
+		string moveRaw = "12";
+		string maxRaw = "0";
+		bool muteAudio = true;
+		bool sleepGuard = true;
+		bool selfTest = false;
+
+		i64 index = 0;
+		while (index < args.length) {
+			string arg = args[index];
+			if (arg == "-h" || arg == "--help") {
+				return CurtainConfig(helpRequested = true, helpText = USAGE_TEXT);
+			}
+			if (arg == "--no-mute") {
+				muteAudio = false;
+				index += 1;
+				continue;
+			}
+			if (arg == "--no-sleep-guard") {
+				sleepGuard = false;
+				index += 1;
+				continue;
+			}
+			if (arg == "--self-test") {
+				selfTest = true;
+				index += 1;
+				continue;
+			}
+			string name = arg;
+			string? inlineValue = null;
+			i64 eq = arg.indexOf("=");
+			if (arg.startsWith("--") && eq > 2) {
+				name = arg.slice(0, eq);
+				inlineValue = arg.sliceFrom(eq + 1);
+			}
+			if (name == "--arm-ms" || name == "--move-px" || name == "--max-seconds") {
+				string value = "";
+				if (inlineValue != null) {
+					value = inlineValue;
+					index += 1;
+				} else {
+					if (index + 1 >= args.length) {
+						throw InvalidArgumentError(f"missing value for option '{name}'");
+					}
+					value = args[index + 1];
+					index += 2;
+				}
+				if (name == "--arm-ms") {
+					armRaw = value;
+				} else if (name == "--move-px") {
+					moveRaw = value;
+				} else {
+					maxRaw = value;
+				}
+				continue;
+			}
+			if (arg.startsWith("-")) {
+				throw InvalidArgumentError(f"unknown option '{arg}'");
+			}
+			throw InvalidArgumentError(f"unexpected argument '{arg}'");
+		}
+
+		i32 armMs = CurtainConfig.parseBoundedInt(armRaw, "--arm-ms", 0, 60000);
+		f64 movePx = CurtainConfig.parseBoundedDouble(moveRaw, "--move-px", 1.0, 500.0);
+		i32 maxSeconds = CurtainConfig.parseBoundedInt(maxRaw, "--max-seconds", 0, 86400);
+		return CurtainConfig(
+			armMs = armMs,
+			moveThresholdPx = movePx,
+			maxSeconds = maxSeconds,
+			muteAudio = muteAudio,
+			sleepGuard = sleepGuard,
+			selfTest = selfTest,
+		);
+	}
+
+	/// Strictly parses an integer option and verifies its inclusive bounds.
+	public static i32 parseBoundedInt(string raw, string flagName, i32 minimum, i32 maximum) {
+		string text = raw.trim();
+		if (text.isEmpty) {
+			throw InvalidArgumentError(f"{flagName} must be an integer between {minimum} and {maximum}");
+		}
+		i64 index = 0;
+		bool negative = false;
+		if (text.startsWith("-")) {
+			negative = true;
+			index = 1;
+		} else if (text.startsWith("+")) {
+			index = 1;
+		}
+		if (index >= text.length) {
+			throw InvalidArgumentError(f"{flagName} must be an integer, got '{raw}'");
+		}
+		i64 value = 0;
+		while (index < text.length) {
+			u8 ch = text.byteAt(index);
+			if (!ASCII.isDigit(ch)) {
+				throw InvalidArgumentError(f"{flagName} must be an integer, got '{raw}'");
+			}
+			i64 digit = i64(ch - '0');
+			if (value > (2147483648 - digit) / 10) {
+				throw InvalidArgumentError(f"{flagName} is out of range ({minimum}..{maximum}), got '{raw}'");
+			}
+			value = value * 10 + digit;
+			index += 1;
+		}
+		i64 signedValue = negative ? -value : value;
+		if (signedValue < i64(minimum) || signedValue > i64(maximum)) {
+			throw InvalidArgumentError(f"{flagName} must be between {minimum} and {maximum}, got {signedValue}");
+		}
+		return i32(signedValue);
+	}
+
+	/// Strictly parses a finite decimal option and verifies its inclusive bounds.
+	public static f64 parseBoundedDouble(string raw, string flagName, f64 minimum, f64 maximum) {
+		string text = raw.trim();
+		if (text.isEmpty) {
+			throw InvalidArgumentError(f"{flagName} must be a number between {minimum} and {maximum}");
+		}
+		i64 index = 0;
+		if (text.startsWith("-") || text.startsWith("+")) {
+			index = 1;
+		}
+		i64 digits = 0;
+		i64 dots = 0;
+		while (index < text.length) {
+			u8 ch = text.byteAt(index);
+			if (ASCII.isDigit(ch)) {
+				digits += 1;
+			} else if (ch == '.') {
+				dots += 1;
+				if (dots > 1) {
+					throw InvalidArgumentError(f"{flagName} must be a number, got '{raw}'");
+				}
+			} else {
+				throw InvalidArgumentError(f"{flagName} must be a number, got '{raw}'");
+			}
+			index += 1;
+		}
+		if (digits == 0) {
+			throw InvalidArgumentError(f"{flagName} must be a number, got '{raw}'");
+		}
+		f64? parsed = text.parseF64();
+		if (parsed == null || !Math.isFinite(parsed) || parsed < minimum || parsed > maximum) {
+			throw InvalidArgumentError(f"{flagName} must be between {minimum} and {maximum}, got '{raw}'");
+		}
+		return parsed;
+	}
+}
