@@ -78,7 +78,6 @@
         format = pkgs.runCommand "night-curtain-format-check" {
           inherit src;
         } ''
-          export HOME="$TMPDIR"
           cd "$src"
           ${btrc.packages.${system}.btrc-format}/bin/btrc-format --check *.btrc tests/*.btrc
           touch "$out"
