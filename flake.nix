@@ -4,12 +4,15 @@
   inputs = {
     btrc.url = "github:btr-apps/btrc";
     nixpkgs.follows = "btrc/nixpkgs";
+    nixpkgs-darwin.follows = "btrc/nixpkgs-darwin";
   };
 
-  outputs = { self, btrc, nixpkgs }:
+  outputs = { self, btrc, nixpkgs, nixpkgs-darwin }:
     let
-      systems = [ "aarch64-darwin" "x86_64-darwin" "x86_64-linux" "aarch64-linux" ];
-      eachSystem = fn: nixpkgs.lib.genAttrs systems (system: fn system nixpkgs.legacyPackages.${system});
+      systems = [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ];
+      pkgsFor = system:
+        (if nixpkgs.lib.hasSuffix "-darwin" system then nixpkgs-darwin else nixpkgs).legacyPackages.${system};
+      eachSystem = fn: nixpkgs.lib.genAttrs systems (system: fn system (pkgsFor system));
       cleanSrc = pkgs: pkgs.lib.cleanSourceWith {
         src = self;
         filter = path: _type:
@@ -24,16 +27,17 @@
           && !(pkgs.lib.hasSuffix ".o" base)
           && !(pkgs.lib.hasSuffix ".dSYM" base);
       };
+      platformBuildInputs = pkgs:
+        pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libx11 pkgs.xorgproto ]
+        ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_26 ];
     in {
       packages = eachSystem (system: pkgs: {
         night-curtain = (btrc.lib.buildPackage pkgs {
           name = "night-curtain";
           src = cleanSrc pkgs;
-          programs = {
-            night-curtain = "src/Main.btrc";
-          };
-          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libx11 pkgs.xorgproto ];
-          linkPlan = true;
+          package = ".";
+          binName = "night-curtain";
+          buildInputs = platformBuildInputs pkgs;
         }).overrideAttrs (old: {
           meta = (old.meta or { }) // {
             description = "OLED-safe pure-black display curtain and sleep inhibitor for macOS and Linux/Steam Deck";
@@ -58,33 +62,38 @@
         unitSuite = btrc.lib.buildPackage pkgs {
           name = "night-curtain-tests";
           inherit src;
-          programs = {
-            test-night-curtain = "tests/TestNightCurtain.btrc";
-          };
-          linkPlan = true;
+          package = "tests";
+          binName = "night-curtain-tests";
+          buildInputs = platformBuildInputs pkgs;
         };
       in {
         unit = pkgs.runCommand "night-curtain-unit-check" { } ''
-          ${unitSuite}/bin/test-night-curtain
-          mkdir -p "$out"
+          BTRC_GUI_BACKGROUND=1 ${unitSuite}/bin/night-curtain-tests
+          touch "$out"
+        '';
+        self-test = pkgs.runCommand "night-curtain-self-test" { } ''
+          BTRC_GUI_BACKGROUND=1 ${self.packages.${system}.night-curtain}/bin/night-curtain --self-test
+          touch "$out"
         '';
         format = pkgs.runCommand "night-curtain-format-check" {
           inherit src;
         } ''
+          export HOME="$TMPDIR"
           cd "$src"
-          ${btrc.packages.${system}.btrc-format}/bin/btrc-format check src tests
-          mkdir -p "$out"
+          ${btrc.packages.${system}.btrc-format}/bin/btrc-format --check *.btrc tests/*.btrc
+          touch "$out"
         '';
         native-lint = pkgs.runCommand "night-curtain-native-lint" {
           inherit src;
-          nativeBuildInputs = [ pkgs.pkg-config ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libx11 pkgs.xorgproto ];
+          nativeBuildInputs = [ pkgs.pkg-config ] ++ platformBuildInputs pkgs;
         } (if pkgs.stdenv.hostPlatform.isDarwin then ''
           ${pkgs.stdenv.cc}/bin/cc -x objective-c -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$src/native" -c "$src/native/mac_curtain.m" -o /dev/null
-          mkdir -p "$out"
+          ${pkgs.stdenv.cc}/bin/cc -x c -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$src/native" -c "$src/native/gamepad_test.c" -o /dev/null
+          touch "$out"
         '' else ''
           ${pkgs.stdenv.cc}/bin/cc -x c -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$src/native" $(pkg-config --cflags x11) -c "$src/native/linux_input.c" -o /dev/null
-          mkdir -p "$out"
+          ${pkgs.stdenv.cc}/bin/cc -x c -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$src/native" -c "$src/native/gamepad_test.c" -o /dev/null
+          touch "$out"
         '');
         package = self.packages.${system}.night-curtain;
       });
@@ -93,11 +102,11 @@
         default = pkgs.mkShell {
           packages = [
             btrc.packages.${system}.btrc-build
-            btrc.packages.${system}.btrcpy
-            btrc.packages.${system}.btrc-native-plan
             btrc.packages.${system}.btrc-format
+            btrc.packages.${system}.btrc-test
+            btrc.packages.${system}.btrcpy
             pkgs.pkg-config
-          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libx11 pkgs.xorgproto ];
+          ] ++ platformBuildInputs pkgs;
         };
       });
     };
