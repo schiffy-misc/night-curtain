@@ -48,6 +48,7 @@
         night-curtain = {
           type = "app";
           program = "${self.packages.${system}.night-curtain}/bin/night-curtain";
+          meta.description = "OLED-safe pure-black display curtain and sleep inhibitor for macOS and Linux/Steam Deck";
         };
         default = self.apps.${system}.night-curtain;
       });
